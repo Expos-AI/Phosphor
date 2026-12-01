@@ -1,0 +1,613 @@
+'use strict';
+// ---------- plumbing ----------
+const qs = new URLSearchParams(location.search);
+if (qs.get('t')) { sessionStorage.setItem('fp_t', qs.get('t')); history.replaceState(null, '', '/'); }
+const TOKEN = sessionStorage.getItem('fp_t') || '';
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const enc = encodeURIComponent;
+
+async function api(path, opts = {}) {
+  const headers = { 'X-Token': TOKEN, ...(opts.headers || {}) };
+  let body = opts.body;
+  if (body && !(body instanceof FormData) && typeof body !== 'string') { body = JSON.stringify(body); headers['Content-Type'] = 'application/json'; }
+  const r = await fetch('/api/' + path, { method: opts.method || 'GET', headers, body });
+  const ct = r.headers.get('content-type') || '';
+  const data = ct.includes('json') ? await r.json() : await r.text();
+  if (!r.ok) throw new Error((data && data.error) || r.statusText);
+  return data;
+}
+const img = (path, extra = '') => `/api/${path}?t=${TOKEN}${extra}&_=${Date.now()}`;
+
+let toastTimer;
+function toast(msg, err = false) {
+  const t = $('#toast'); t.textContent = msg; t.className = 'show' + (err ? ' err' : '');
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.className = '', 2600);
+}
+const fail = e => toast(e.message || String(e), true);
+function debounce(fn, ms) { let h; return (...a) => { clearTimeout(h); h = setTimeout(() => fn(...a), ms); }; }
+
+// ---------- state ----------
+let S = null;          // last /api/state
+let currentTab = 'display';
+let readings = [];     // sensor readings
+let fonts = [];
+
+$$('nav button').forEach(b => b.onclick = () => showTab(b.dataset.tab));
+function showTab(name) {
+  currentTab = name;
+  $$('nav button').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
+  $$('.tab').forEach(t => t.classList.toggle('active', t.id === 'tab-' + name));
+  if (name === 'settings') fillSettings();
+  if (name === 'editor') editorOpen();
+  if (name === 'sensors') refreshSensors();
+  if (name === 'log') refreshLog();
+}
+
+// ---------- status polling ----------
+const STATE_TEXT = { streaming: 'Streaming', searching: 'Looking for the panel…', connecting: 'Connecting…', recovering: 'Recovering…', paused: 'Paused' };
+async function pollState() {
+  try {
+    S = await api('state');
+    renderStatus();
+    renderBanners();
+    renderDisplayControls();
+    renderGallery();
+    renderSetup();
+  } catch (e) {
+    $('#sideStatus .txt').textContent = 'UI disconnected';
+    $('#sideStatus .dot').className = 'dot bad';
+  }
+}
+
+async function runSetup() {
+  try { await api('sensors/setup', { method: 'POST' }); toast('Downloading sensor support…'); } catch (e) { fail(e); }
+}
+function renderSetup() {
+  const st = S.setup; if (!st) { $('#btnSetup').style.display = 'none'; return; }
+  const ready = S.providers['LibreHardwareMonitor'] === 'ok';
+  let msg = st.error ? 'Failed: ' + st.error : st.step || (ready ? 'Sensors are working.' : '');
+  if (!st.running) msg += (st.pawnio ? ' · PawnIO driver installed' : ' · PawnIO driver not installed yet');
+  $('#setupStatus').textContent = msg;
+  $('#btnSetup').disabled = st.running;
+  $('#btnSetup').textContent = ready ? 'Re-download / update sensors' : 'Download & set up sensors';
+  const bar = $('#setupBar');
+  bar.classList.toggle('on', st.running);
+  bar.classList.toggle('indet', st.running && st.progress < 0);
+  bar.firstElementChild.style.width = st.progress > 0 ? (st.progress * 100).toFixed(0) + '%' : '0';
+}
+$('#btnSetup').onclick = runSetup;
+$('#restoreThemes').onclick = async () => {
+  if (!confirm('Restore all built-in themes to their original designs? Your own themes are not affected, but edits made to built-in themes will be lost.')) return;
+  try { await api('themes-restore', { method: 'POST' }); galleryKey = ''; toast('Built-in themes restored'); pollState(); } catch (e) { fail(e); }
+};
+
+function renderStatus() {
+  const p = S.panel;
+  $('#ver').textContent = 'v' + S.version;
+  const dot = $('#sideStatus .dot');
+  dot.className = 'dot ' + (p.state === 'streaming' ? 'ok' : p.state === 'recovering' ? 'bad' : 'warn');
+  $('#sideStatus .txt').textContent = STATE_TEXT[p.state] || p.state;
+  let line = STATE_TEXT[p.state] || p.state;
+  if (p.state === 'streaming') line += ` · ${p.fps.toFixed(1)} fps · ${p.kbps.toFixed(0)} KB/s · up ${p.uptime}`;
+  if (p.profileText) line += `<br>${esc(p.profileText)}`;
+  if (p.recoveries) line += `<br>Auto-recovered ${p.recoveries}× · last: ${esc(p.lastError)}`;
+  if (S.shown && S.config.carousel) line += `<br>Showing: ${esc(S.shown)}`;
+  $('#statline').innerHTML = line;
+  $('#btnPause').textContent = p.state === 'paused' ? 'Resume' : 'Pause';
+  $('#btnRestartUsb').disabled = !S.admin;
+}
+
+function renderBanners() {
+  const b = [];
+  if (S.conflicts && S.conflicts.length)
+    b.push(['bad', `${S.conflicts.join(', ')} is running and holds the panel. Phosphor replaces it.`, 'Close it', 'closeConflicts']);
+  if (S.panel.state === 'searching' && (Date.now() - new Date(S.panel.since)) > 30000)
+    b.push(['warn', "No panel found. Check the cooler's USB cable is on an internal USB 2.0 header. If Device Manager shows \"Unknown USB Device (Port Reset Failed)\", the screen's controller is hung — shut down, switch the PSU off for 30 seconds, then boot."]);
+  const lhm = S.providers['LibreHardwareMonitor'];
+  if (lhm && lhm !== 'ok' && !lhm.startsWith('starting'))
+    b.push(['warn', S.setup && S.setup.running ? 'Setting up sensors: ' + S.setup.step
+      : lhm.startsWith('stopped') ? 'Sensor library problem: ' + lhm.replace(/^stopped: (sidecar failed to start: )?/, '').replace(/ \(restarting\)$/, '')
+      : 'Temperatures, clocks and fan speeds need a one-time setup.',
+      S.setup && S.setup.running ? 'Details' : lhm.startsWith('stopped') ? 'Repair' : 'Set up automatically',
+      S.setup && S.setup.running ? 'goSettings' : 'runSetup']);
+  if (S.mediaError) b.push(['warn', 'Background: ' + S.mediaError]);
+  if (!S.admin) b.push(['info', 'Not running as administrator — automatic USB device restarts and CPU temperatures need it.']);
+  $('#banners').innerHTML = b.map(([k, msg, btn, act]) =>
+    `<div class="banner ${k}"><span>${esc(msg)}</span>${btn ? `<button class="btn small" data-act="${act}">${btn}</button>` : ''}</div>`).join('');
+}
+$('#banners').addEventListener('click', async e => {
+  const act = e.target.dataset.act;
+  if (act === 'closeConflicts') { try { await api('conflicts/close', { method: 'POST' }); toast('Closed. Connecting…'); } catch (err) { fail(err); } }
+  if (act === 'goSettings') showTab('settings');
+  if (act === 'runSetup') { runSetup(); showTab('settings'); }
+});
+
+// ---------- display tab ----------
+const liveImg = $('#livePreview');
+function refreshLive() {
+  if (currentTab !== 'display' || document.hidden) return setTimeout(refreshLive, 400);
+  liveImg.onload = liveImg.onerror = () => setTimeout(refreshLive, 200);
+  liveImg.src = img('preview.jpg');
+}
+refreshLive();
+
+let briDragging = false;
+let vivDragging = false;
+function renderDisplayControls() {
+  const c = S.config;
+  if (!briDragging) { $('#brightness').value = c.brightness; $('#briVal').textContent = c.brightness + '%'; }
+  if (!vivDragging) { $('#vivid').value = c.vivid; $('#vivVal').textContent = c.vivid ? c.vivid + '%' : 'off'; }
+  $$('#orientation button').forEach(b => b.classList.toggle('on', +b.dataset.v === c.orientation));
+  $$('#transition button').forEach(b => b.classList.toggle('on', b.dataset.v === c.transition));
+  $('#splash').checked = !!c.splash;
+}
+const saveVivid = debounce(v => patchConfig(c => c.vivid = v).catch(fail).finally(() => vivDragging = false), 150);
+$('#vivid').oninput = e => { vivDragging = true; $('#vivVal').textContent = +e.target.value ? e.target.value + '%' : 'off'; saveVivid(+e.target.value); };
+$$('#transition button').forEach(b => b.onclick = () => patchConfig(c => c.transition = b.dataset.v).then(renderDisplayControls).catch(fail));
+$('#splash').onchange = e => patchConfig(c => c.splash = e.target.checked).catch(fail);
+$('#btnSplash').onclick = () => api('panel/splash', { method: 'POST' }).catch(fail);
+async function patchConfig(fn) {
+  const c = structuredClone(S.config); fn(c);
+  S.config = await api('config', { method: 'PUT', body: c });
+  return S.config;
+}
+const saveBrightness = debounce(v => patchConfig(c => c.brightness = v).catch(fail).finally(() => briDragging = false), 150);
+$('#brightness').oninput = e => { briDragging = true; $('#briVal').textContent = e.target.value + '%'; saveBrightness(+e.target.value); };
+$$('#orientation button').forEach(b => b.onclick = () => patchConfig(c => c.orientation = +b.dataset.v).then(renderDisplayControls).catch(fail));
+$('#btnPause').onclick = () => api('panel/pause?on=' + (S.panel.state === 'paused' ? '0' : '1'), { method: 'POST' }).then(pollState).catch(fail);
+$('#btnReconnect').onclick = () => api('panel/reconnect', { method: 'POST' }).then(() => toast('Reconnecting…')).catch(fail);
+$('#btnRestartUsb').onclick = () => api('panel/restart', { method: 'POST' }).then(() => toast('Repairing the USB device…')).catch(fail);
+
+let galleryKey = '', thumbStamp = Date.now();
+setInterval(() => { thumbStamp = Date.now(); galleryKey = ''; }, 15000);
+function renderGallery() {
+  const key = JSON.stringify([S.themes, S.config.activeTheme, S.shown, thumbStamp]);
+  if (key === galleryKey) return;
+  galleryKey = key;
+  // group by the family prefix ("Cyber Red - Core" -> "Cyber Red")
+  const groups = new Map();
+  for (const n of S.themes) {
+    const fam = n.includes(' - ') ? n.split(' - ')[0] : (SHOWCASE.includes(n) ? 'Showcase' : 'Classic');
+    if (!groups.has(fam)) groups.set(fam, []);
+    groups.get(fam).push(n);
+  }
+  const order = [...groups.keys()].sort((a, b) => rankFam(a) - rankFam(b) || a.localeCompare(b));
+  $('#gallery').innerHTML = order.map(fam => `<div class="gal-group">${esc(fam)}</div>` + groups.get(fam).map(n => `
+    <div class="thumb ${n === S.config.activeTheme ? 'active' : ''}" data-name="${esc(n)}" title="Click to show · double-click to edit">
+      ${n === S.shown && S.config.carousel ? '<span class="badge">ON SCREEN</span>' : ''}<span class="live">LIVE</span>
+      <img loading="lazy" src="/api/themes/${enc(n)}/thumb.jpg?t=${TOKEN}&s=240&v=${thumbStamp}">
+      <div>${esc(n.includes(' - ') ? n.split(' - ').slice(1).join(' - ') : n)}</div></div>`).join('')).join('');
+}
+const SHOWCASE = ['Hyperdrive', 'Reactor Core'];
+function rankFam(f) { return ({ Showcase: 0, Matrix: 1, 'Cyber Red': 2, Spectrum: 3, Vaporwave: 4, Classic: 9 })[f] ?? 5; }
+// Hovering a theme plays it live in its card.
+let hoverTimer = null;
+$('#gallery').addEventListener('mouseover', e => {
+  const t = e.target.closest('.thumb'); if (!t || t.dataset.live) return;
+  $$('.thumb[data-live]').forEach(x => delete x.dataset.live);
+  t.dataset.live = '1'; clearInterval(hoverTimer);
+  const img = $('img', t), name = t.dataset.name;
+  const tick = () => {
+    if (!t.dataset.live) return clearInterval(hoverTimer);
+    const next = new Image();
+    next.onload = () => { if (t.dataset.live) img.src = next.src; };
+    next.src = `/api/themes/${enc(name)}/thumb.jpg?t=${TOKEN}&s=240&_=${Date.now()}`;
+  };
+  tick(); hoverTimer = setInterval(tick, 120);
+});
+$('#gallery').addEventListener('mouseleave', () => { $$('.thumb[data-live]').forEach(x => delete x.dataset.live); clearInterval(hoverTimer); });
+$('#gallery').addEventListener('mouseout', e => {
+  const t = e.target.closest('.thumb'); if (t && !t.contains(e.relatedTarget)) delete t.dataset.live;
+});
+$('#gallery').addEventListener('click', e => {
+  const t = e.target.closest('.thumb'); if (!t) return;
+  api(`themes/${enc(t.dataset.name)}/activate`, { method: 'POST' }).then(pollState).catch(fail);
+});
+$('#gallery').addEventListener('dblclick', e => {
+  const t = e.target.closest('.thumb'); if (!t) return;
+  edName = t.dataset.name; showTab('editor');
+});
+$('#btnNewTheme').onclick = async () => {
+  const name = prompt('Name for the new theme:', 'My theme'); if (!name) return;
+  try { edName = await api('themes', { method: 'POST', body: { name, from: '' } }); await pollState(); showTab('editor'); } catch (e) { fail(e); }
+};
+$('#importFile').onchange = async e => {
+  const f = e.target.files[0]; if (!f) return;
+  const fd = new FormData(); fd.append('file', f);
+  try { const n = await api('themes/import', { method: 'POST', body: fd }); toast('Imported ' + n); pollState(); } catch (err) { fail(err); }
+  e.target.value = '';
+};
+
+// ---------- sensors tab ----------
+async function loadReadings() {
+  const d = await api('sensors'); readings = d.readings || []; return d;
+}
+async function refreshSensors() {
+  if (currentTab !== 'sensors') return;
+  try {
+    const d = await loadReadings();
+    $('#providers').innerHTML = Object.entries(d.providers).map(([k, v]) => `<div><b>${esc(k)}</b>: ${esc(v)}</div>`).join('');
+    const f = $('#sensorSearch').value.toLowerCase();
+    let g = '', rows = '';
+    for (const r of readings) {
+      if (f && !(r.label + ' ' + r.key).toLowerCase().includes(f)) continue;
+      if (r.group !== g) { g = r.group; rows += `<tr class="grp"><td colspan="3">${esc(g)}</td></tr>`; }
+      rows += `<tr><td>${esc(r.label)}</td><td class="num">${fmt(r.value)} ${esc(r.unit)}</td><td><code title="Click to copy">${esc(r.key)}</code></td></tr>`;
+    }
+    $('#sensorRows').innerHTML = rows || '<tr><td colspan="3" class="muted">No readings yet.</td></tr>';
+  } catch (e) { /* ignore */ }
+  setTimeout(refreshSensors, 1000);
+}
+const fmt = v => Math.abs(v) >= 100 ? v.toFixed(0) : v.toFixed(1);
+$('#sensorRows').addEventListener('click', e => { if (e.target.tagName === 'CODE') { navigator.clipboard?.writeText(e.target.textContent); toast('Copied ' + e.target.textContent); } });
+
+// ---------- log tab ----------
+async function refreshLog() {
+  if (currentTab !== 'log') return;
+  try {
+    const d = await api('logs');
+    const el = $('#log'); const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+    el.innerHTML = d.entries.map(e => `<div class="${e.level}">${new Date(e.time).toLocaleTimeString()}  ${e.level.padEnd(5)} ${esc(e.msg)}</div>`).join('');
+    if (atBottom) el.scrollTop = el.scrollHeight;
+  } catch (e) { }
+  setTimeout(refreshLog, 2000);
+}
+$('#openLogs').onclick = () => api('open?what=logs', { method: 'POST' });
+
+// ---------- settings tab ----------
+const SET_FIELDS = ['fps', 'videoFps', 'quality', 'fahrenheit', 'carousel', 'carouselSeconds', 'nightMode', 'nightStart', 'nightEnd', 'nightBrightness', 'allowDeviceReset', 'healthCheck', 'verbose', 'lhmPath', 'ffmpegPath'];
+function fillSettings() {
+  if (!S) return setTimeout(fillSettings, 300);
+  const c = S.config;
+  for (const k of SET_FIELDS) {
+    const el = $('#s_' + k); if (!el) continue;
+    if (el.type === 'checkbox') el.checked = !!c[k]; else el.value = c[k] ?? '';
+  }
+  $('#s_autostart').checked = S.autostart;
+  $('#qVal').textContent = c.quality; $('#nbVal').textContent = c.nightBrightness + '%';
+  $('#s_carouselThemes').innerHTML = S.themes.map(n => `<label class="check"><input type="checkbox" value="${esc(n)}" ${c.carouselThemes?.includes(n) ? 'checked' : ''}> ${esc(n)}</label>`).join('');
+  $('#lhmFound').textContent = S.lhm ? 'Using: ' + S.lhm : 'LibreHardwareMonitorLib.dll not found yet.';
+  $('#ffFound').textContent = S.ffmpeg ? 'Using: ' + S.ffmpeg : 'ffmpeg.exe not found — video backgrounds disabled.';
+  $('#adminNote').textContent = S.admin ? 'Running as administrator.' : 'Needs Phosphor to run as administrator (it does when started normally).';
+}
+$('#s_quality').oninput = e => $('#qVal').textContent = e.target.value;
+$('#s_nightBrightness').oninput = e => $('#nbVal').textContent = e.target.value + '%';
+$('#saveSettings').onclick = async () => {
+  try {
+    await patchConfig(c => {
+      for (const k of SET_FIELDS) {
+        const el = $('#s_' + k); if (!el) continue;
+        c[k] = el.type === 'checkbox' ? el.checked : (el.type === 'number' || el.type === 'range' || el.tagName === 'SELECT') ? +el.value : el.value.trim();
+      }
+      c.carouselThemes = $$('#s_carouselThemes input:checked').map(i => i.value);
+    });
+    if ($('#s_autostart').checked !== S.autostart) await api('autostart?on=' + ($('#s_autostart').checked ? 1 : 0), { method: 'POST' });
+    await pollState(); fillSettings();
+    $('#settingsSaved').textContent = 'Saved ' + new Date().toLocaleTimeString();
+  } catch (e) { fail(e); }
+};
+$('#openData').onclick = () => api('open', { method: 'POST' });
+
+// ---------- theme editor ----------
+let edName = null, T = null, sel = 'bg', boxes = [], media = [];
+const KIND_LABEL = { sensor: 'Sensor', ring: 'Ring', bar: 'Bar', graph: 'Graph', clock: 'Clock', text: 'Text', image: 'Image', rect: 'Rect', brackets: 'HUD', sun: 'Sun', grid: 'Grid', scanlines: 'Lines', rain: 'Rain', warp: 'Warp' };
+
+async function editorOpen() {
+  if (!S) return setTimeout(editorOpen, 300);
+  if (!fonts.length) fonts = await api('fonts').catch(() => []);
+  await loadReadings().catch(() => {});
+  if (!edName || !S.themes.includes(edName)) edName = S.config.activeTheme;
+  $('#edTheme').innerHTML = S.themes.map(n => `<option ${n === edName ? 'selected' : ''}>${esc(n)}</option>`).join('');
+  await loadTheme(edName);
+}
+$('#edTheme').onchange = e => loadTheme(e.target.value);
+
+async function loadTheme(name) {
+  try {
+    edName = name; T = await api('themes/' + enc(name)); T.widgets = T.widgets || [];
+    media = await api(`themes/${enc(name)}/media`).catch(() => []) || [];
+    sel = 'bg'; renderLayers(); renderProps(); refreshEdit();
+  } catch (e) { fail(e); }
+}
+
+const saveTheme = debounce(async () => {
+  try {
+    await api('themes/' + enc(edName), { method: 'PUT', body: T });
+    $('#edSaved').textContent = 'Saved ' + new Date().toLocaleTimeString();
+    refreshEdit();
+  } catch (e) { fail(e); }
+}, 250);
+function changed(relayer = false) { if (relayer) renderLayers(); $('#edSaved').textContent = 'Saving…'; saveTheme(); }
+
+// Keep the editor preview moving for animated themes.
+setInterval(() => {
+  if (currentTab !== 'editor' || !T || dragging || document.hidden) return;
+  const next = new Image();
+  next.onload = () => { if (!dragging) $('#edImg').src = next.src; };
+  next.src = `/api/themes/${enc(edName)}/edit.jpg?t=${TOKEN}&_=${Date.now()}`;
+}, 200);
+
+let editTimer;
+function refreshEdit() {
+  clearTimeout(editTimer);
+  if (!T) return;
+  const im = $('#edImg');
+  im.onload = im.onerror = null;
+  im.src = `/api/themes/${enc(edName)}/edit.jpg?t=${TOKEN}&_=${Date.now()}`;
+  api(`themes/${enc(edName)}/boxes`).then(d => { boxes = d.boxes || []; drawBoxes(); }).catch(() => {});
+  editTimer = setTimeout(() => { if (currentTab === 'editor' && !dragging) refreshEdit(); else editTimer = setTimeout(refreshEdit, 1000); }, 1000);
+}
+
+function scale() { return $('#edCanvas').clientWidth / (T.width || 480); }
+let boxesKey = '';
+function drawBoxes(force = false) {
+  if (dragging) return;
+  const k = scale();
+  const key = JSON.stringify([boxes, sel, k, T.widgets.map(w => w.hidden)]);
+  if (key === boxesKey && !force) return;
+  boxesKey = key;
+  $('#edBoxes').innerHTML = boxes.map(b => {
+    const w = T.widgets.find(x => x.id === b.id); if (!w || w.hidden) return '';
+    return `<div class="box ${b.id === sel ? 'sel' : ''}" data-id="${esc(b.id)}" style="left:${b.x * k}px;top:${b.y * k}px;width:${b.w * k}px;height:${b.h * k}px"></div>`;
+  }).join('');
+}
+window.addEventListener('resize', () => T && drawBoxes());
+
+// Hit-test in JS so overlapping widgets stay reachable: the topmost widget
+// under the cursor wins, the selected one can always be dragged, and
+// clicking again without moving selects the next one underneath.
+function hits(e) {
+  const r = $('#edCanvas').getBoundingClientRect(), k = scale();
+  const x = (e.clientX - r.left) / k, y = (e.clientY - r.top) / k;
+  const order = T.widgets.map(w => w.id);
+  return boxes.filter(b => { const w = T.widgets.find(q => q.id === b.id); return w && !w.hidden && x >= b.x - 3 && x <= b.x + b.w + 3 && y >= b.y - 3 && y <= b.y + b.h + 3; })
+    .sort((a, b) => (bgish(a.id) - bgish(b.id)) || (order.indexOf(b.id) - order.indexOf(a.id))).map(b => b.id);
+}
+// Full-screen effect layers shouldn't swallow clicks meant for widgets.
+function bgish(id) {
+  const k = (T.widgets.find(w => w.id === id) || {}).kind;
+  return ['scanlines', 'grid', 'sun', 'brackets', 'rain', 'warp'].includes(k) ? 1 : 0;
+}
+let dragging = null;
+$('#edBoxes').addEventListener('mousedown', e => {
+  const c = hits(e);
+  if (!c.length) { select('bg'); return; }
+  const wasSel = c.includes(sel);
+  const id = wasSel ? sel : c[0];
+  const w = T.widgets.find(x => x.id === id);
+  if (!wasSel) select(id);
+  dragging = { w, sx: e.clientX, sy: e.clientY, ox: w.x, oy: w.y, moved: false, cycle: wasSel ? c : null };
+  e.preventDefault();
+});
+window.addEventListener('mousemove', e => {
+  if (!dragging) return;
+  const k = scale(); const dx = (e.clientX - dragging.sx) / k, dy = (e.clientY - dragging.sy) / k;
+  if (Math.abs(dx) + Math.abs(dy) > 1) dragging.moved = true;
+  if (!dragging.moved) return;
+  dragging.w.x = Math.round(dragging.ox + dx); dragging.w.y = Math.round(dragging.oy + dy);
+  const sb = $(`.box[data-id="${CSS.escape(dragging.w.id)}"]`), b = boxes.find(q => q.id === dragging.w.id);
+  if (sb && b) { sb.style.left = (b.x + dragging.w.x - dragging.ox) * k + 'px'; sb.style.top = (b.y + dragging.w.y - dragging.oy) * k + 'px'; }
+});
+window.addEventListener('mouseup', () => {
+  if (!dragging) return;
+  const d = dragging; dragging = null;
+  if (d.moved) {
+    const b = boxes.find(q => q.id === d.w.id); if (b) { b.x += d.w.x - d.ox; b.y += d.w.y - d.oy; }
+    renderProps(); changed(); drawBoxes(true);
+  } else if (d.cycle && d.cycle.length > 1) {
+    select(d.cycle[(d.cycle.indexOf(sel) + 1) % d.cycle.length]);
+  }
+});
+document.addEventListener('keydown', e => {
+  if (currentTab !== 'editor' || sel === 'bg' || ['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement.tagName)) return;
+  const w = T.widgets.find(x => x.id === sel); if (!w) return;
+  const step = e.shiftKey ? 10 : 1;
+  const mv = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] }[e.key];
+  if (mv) { w.x += mv[0]; w.y += mv[1]; e.preventDefault(); renderProps(); changed(); }
+  if (e.key === 'Delete') { removeWidget(w.id); e.preventDefault(); }
+});
+
+function select(id) { sel = id; renderLayers(); renderProps(); drawBoxes(true); }
+
+function renderLayers() {
+  $('#bgLayer').classList.toggle('sel', sel === 'bg');
+  // Top of the list = drawn last (on top), like an image editor.
+  $('#layers').innerHTML = [...T.widgets].reverse().map(w => `
+    <div class="layer ${w.id === sel ? 'sel' : ''} ${w.hidden ? 'hidden' : ''}" data-id="${esc(w.id)}">
+      <span class="kind">${KIND_LABEL[w.kind] || w.kind}</span><span class="nm">${esc(w.name || w.text || w.sensor || w.kind)}</span>
+      <span class="ic" data-a="up" title="Bring forward">▲</span><span class="ic" data-a="down" title="Send backward">▼</span>
+      <span class="ic" data-a="hide" title="Show / hide">${w.hidden ? '◌' : '●'}</span><span class="ic" data-a="dup" title="Duplicate">⧉</span><span class="ic" data-a="del" title="Delete">✕</span>
+    </div>`).join('');
+}
+$('#bgLayer').onclick = () => select('bg');
+$('#layers').addEventListener('click', e => {
+  const row = e.target.closest('.layer'); if (!row) return;
+  const id = row.dataset.id, i = T.widgets.findIndex(w => w.id === id), a = e.target.dataset.a;
+  if (!a) return select(id);
+  const W = T.widgets;
+  if (a === 'up' && i < W.length - 1) [W[i], W[i + 1]] = [W[i + 1], W[i]];
+  if (a === 'down' && i > 0) [W[i], W[i - 1]] = [W[i - 1], W[i]];
+  if (a === 'hide') W[i].hidden = !W[i].hidden;
+  if (a === 'dup') { const c = structuredClone(W[i]); c.id = newId(); c.x += 12; c.y += 12; c.name = (c.name || c.kind) + ' copy'; W.splice(i + 1, 0, c); sel = c.id; }
+  if (a === 'del') return removeWidget(id);
+  changed(true); renderProps();
+});
+function removeWidget(id) { T.widgets = T.widgets.filter(w => w.id !== id); sel = 'bg'; changed(true); renderProps(); }
+const newId = () => 'w' + Math.random().toString(36).slice(2, 8);
+
+$('#addBtn').onclick = e => { e.stopPropagation(); $('#addMenu').classList.toggle('open'); };
+document.addEventListener('click', () => $('#addMenu').classList.remove('open'));
+$('#addMenu').addEventListener('click', e => {
+  const kind = e.target.dataset.kind; if (!kind) return;
+  const cx = (T.width || 480) / 2, cy = (T.height || 480) / 2;
+  const base = { id: newId(), kind, name: KIND_LABEL[kind], x: cx, y: cy, color: '#ffffff', size: 32, align: 'center' };
+  const d = {
+    sensor: { sensor: 'cpu.temp', showUnit: true, size: 40 },
+    ring: { sensor: 'cpu.temp', w: 200, thickness: 16, min: 20, max: 100, startAngle: -135, sweep: 270, color: '#5cc8ff', color2: '#ffffff22', color3: '#ff5d6c', warn: 85 },
+    bar: { sensor: 'cpu.usage', x: cx - 150, w: 300, h: 14, radius: 7, min: 0, max: 100, color: '#5cc8ff', color2: '#ffffff22' },
+    graph: { sensor: 'cpu.temp', x: cx - 180, y: cy - 60, w: 360, h: 120, min: 20, max: 100, history: 60, radius: 8, thickness: 12, color: '#5cc8ff', color2: '#ffffff10' },
+    clock: { format: 'HH:mm', size: 56 },
+    text: { text: 'Text' },
+    image: { x: cx - 80, y: cy - 80, w: 160, h: 160 },
+    rect: { x: cx - 100, y: cy - 50, w: 200, h: 100, radius: 12, color: '#ffffff22' },
+    brackets: { x: 20, y: 20, w: (T.width || 480) - 40, h: (T.height || 480) - 40, thickness: 3, radius: 36, color: '#ff003c', glow: 6 },
+    sun: { y: cy - 20, w: 220, gradient: ['#ffe66d', '#ff9f1c', '#ff2975', '#c2187a'], count: 8, spin: 0.15, glow: 10 },
+    grid: { x: 0, y: cy + 60, w: T.width || 480, h: (T.height || 480) - cy - 60, color: '#ff2bd6', count: 10, thickness: 2, spin: 0.35, glow: 4 },
+    scanlines: { x: 0, y: 0, w: 0, h: 0, color: '#00000050', thickness: 3 },
+    rain: { x: 0, y: 0, w: T.width || 480, h: T.height || 480, size: 16, color: '#d6ffe0', color2: '#00ff66', speed: 1, sensor: 'cpu.usage', min: 0, max: 100, name: 'Digital rain' },
+    warp: { x: 0, y: 0, w: T.width || 480, h: T.height || 480, count: 240, speed: 0.45, sensor: 'gpu.usage', min: 0, max: 100, gradient: ['#3d4bff', '#00d0ff', '#ffffff'], name: 'Warp starfield' },
+    orbit: { kind: 'ring', sensor: '', w: 320, thickness: 4, segments: 6, gap: 24, startAngle: 0, sweep: 360, rotate: 30, color: '#7fdcff', glow: 4, name: 'Spinning ring' },
+  }[kind];
+  const w = Object.assign(base, d);
+  if (d && d.kind) w.kind = d.kind;
+  T.widgets.push(w); sel = w.id; changed(true); renderProps();
+});
+
+$('#edActivate').onclick = () => api(`themes/${enc(edName)}/activate`, { method: 'POST' }).then(() => { toast('Now on the panel'); pollState(); }).catch(fail);
+$('#edDuplicate').onclick = async () => {
+  const n = prompt('Name for the copy:', edName + ' copy'); if (!n) return;
+  try { edName = await api('themes', { method: 'POST', body: { name: n, from: edName } }); await pollState(); editorOpen(); } catch (e) { fail(e); }
+};
+$('#edRename').onclick = async () => {
+  const n = prompt('New name:', edName); if (!n || n === edName) return;
+  try { await api(`themes/${enc(edName)}/rename?to=${enc(n)}`, { method: 'POST' }); edName = n; await pollState(); editorOpen(); } catch (e) { fail(e); }
+};
+$('#edExport').onclick = () => { location.href = `/api/themes/${enc(edName)}/export?t=${TOKEN}`; };
+$('#edDelete').onclick = async () => {
+  if (!confirm(`Delete theme "${edName}"? This can't be undone.`)) return;
+  try { await api('themes/' + enc(edName), { method: 'DELETE' }); edName = null; await pollState(); editorOpen(); } catch (e) { fail(e); }
+};
+
+// ----- property forms -----
+function F(label, key, type = 'text', o = {}) { return { label, key, type, ...o }; }
+const TEXT_STYLE = [F('Font', 'font', 'font'), F('Size', 'size', 'number'), F('Color', 'color', 'color'), F('Align', 'align', 'select', { opts: ['left', 'center', 'right'] }), F('Shadow', 'shadow', 'check')];
+const GAUGE = [F('Sensor', 'sensor', 'sensor'), F('Min', 'min', 'number'), F('Max', 'max', 'number'), F('Fill color', 'color', 'color'), F('Track color', 'color2', 'color'), F('Warn at', 'warn', 'number', { hint: '0 = off' }), F('Warn color', 'color3', 'color')];
+const FX_TEXT = [F('Effects', '', 'section'), F('Gradient', 'gradient', 'gradient'), F('Flow speed', 'spin', 'number', { step: 0.05, hint: 'cycles/s, 0 = still' }), F('Neon glow', 'glow', 'number', { hint: 'px' }), F('Glitch split', 'chroma', 'number', { hint: 'px' }), F('Split color A', 'color2', 'color'), F('Split color B', 'color3', 'color')];
+const FX_GAUGE = [F('Effects', '', 'section'), F('Gradient', 'gradient', 'gradient'), F('Flow speed', 'spin', 'number', { step: 0.05, hint: 'cycles/s' }), F('Neon glow', 'glow', 'number', { hint: 'px' }), F('Segments', 'segments', 'number', { hint: '0 = solid' }), F('Segment gap', 'gap', 'number', { step: 0.5 })];
+const FX_SHAPE = [F('Effects', '', 'section'), F('Gradient', 'gradient', 'gradient'), F('Flow speed', 'spin', 'number', { step: 0.05 }), F('Neon glow', 'glow', 'number', { hint: 'px' })];
+const FORMS = {
+  text: [F('Text', 'text', 'text', { wide: true }), ...TEXT_STYLE, ...FX_TEXT],
+  sensor: [F('Sensor', 'sensor', 'sensor'), F('Decimals', 'decimals', 'number'), F('Show unit', 'showUnit', 'check'), F('Unit override', 'unit'), F('Prefix', 'text'), F('Suffix', 'suffix'), ...TEXT_STYLE, ...FX_TEXT],
+  clock: [F('Format', 'format', 'clock', { wide: true }), F('Prefix', 'text'), F('Suffix', 'suffix'), ...TEXT_STYLE, ...FX_TEXT],
+  bar: [F('Width', 'w', 'number'), F('Height', 'h', 'number'), ...GAUGE, F('Corner radius', 'radius', 'number'), F('Vertical', 'vertical', 'check'), ...FX_GAUGE],
+  ring: [F('Diameter', 'w', 'number'), F('Thickness', 'thickness', 'number'), F('Start angle', 'startAngle', 'number'), F('Sweep', 'sweep', 'number'), ...GAUGE, ...FX_GAUGE, F('Spin', 'rotate', 'number', { hint: '°/s; no sensor = decorative' })],
+  graph: [F('Width', 'w', 'number'), F('Height', 'h', 'number'), ...GAUGE, F('Seconds shown', 'history', 'number'), F('Corner radius', 'radius', 'number'), F('Line weight', 'thickness', 'number'), ...FX_SHAPE],
+  image: [F('Width', 'w', 'number'), F('Height', 'h', 'number'), F('Image', 'media', 'media', { wide: true }), F('Neon glow', 'glow', 'number', { hint: 'px' })],
+  rect: [F('Width', 'w', 'number'), F('Height', 'h', 'number'), F('Color', 'color', 'color'), F('Corner radius', 'radius', 'number'), ...FX_SHAPE],
+  brackets: [F('Width', 'w', 'number'), F('Height', 'h', 'number'), F('Color', 'color', 'color'), F('Line weight', 'thickness', 'number'), F('Corner length', 'radius', 'number'), ...FX_SHAPE],
+  sun: [F('Diameter', 'w', 'number'), F('Bands', 'count', 'number'), F('Colors (top → bottom)', 'gradient', 'gradient'), F('Band drift speed', 'spin', 'number', { step: 0.05 }), F('Neon glow', 'glow', 'number', { hint: 'px' })],
+  grid: [F('Width', 'w', 'number'), F('Height', 'h', 'number'), F('Color', 'color', 'color'), F('Lines', 'count', 'number'), F('Line weight', 'thickness', 'number'), F('Scroll speed', 'spin', 'number', { step: 0.05 }), F('Neon glow', 'glow', 'number', { hint: 'px' })],
+  rain: [F('Width', 'w', 'number'), F('Height', 'h', 'number'), F('Glyph size', 'size', 'number'), F('Font', 'font', 'font'), F('Head color', 'color', 'color'), F('Trail color', 'color2', 'color'), F('Speed', 'speed', 'number', { step: 0.1 }), F('Speed up with', 'sensor', 'sensor'), F('Idle at', 'min', 'number'), F('Full speed at', 'max', 'number'), F('Neon glow', 'glow', 'number', { hint: 'px' })],
+  warp: [F('Width', 'w', 'number'), F('Height', 'h', 'number'), F('Stars', 'count', 'number'), F('Speed', 'speed', 'number', { step: 0.05 }), F('Color', 'color', 'color'), F('Colors (far → near)', 'gradient', 'gradient'), F('Speed up with', 'sensor', 'sensor'), F('Idle at', 'min', 'number'), F('Full speed at', 'max', 'number'), F('Neon glow', 'glow', 'number', { hint: 'px' })],
+  scanlines: [F('Color', 'color', 'color', { hint: 'use transparency' }), F('Spacing', 'thickness', 'number'), F('Width (0 = full)', 'w', 'number'), F('Height', 'h', 'number')],
+};
+const BG_FORM = [
+  F('Type', 'kind', 'select', { opts: [['color', 'Solid color'], ['gradient', 'Gradient'], ['image', 'Image'], ['gif', 'Animated GIF'], ['video', 'Video (needs ffmpeg)'], ['screen', 'Mirror part of the desktop']], wide: true }),
+  F('Color', 'color', 'color'), F('Color 2', 'color2', 'color', { show: b => b.kind === 'gradient' }), F('Angle', 'angle', 'number', { show: b => b.kind === 'gradient' }),
+  F('File', 'media', 'media', { wide: true, show: b => ['image', 'gif', 'video'].includes(b.kind) }),
+  F('Fit', 'fit', 'select', { opts: ['cover', 'contain', 'stretch'], show: b => ['image', 'gif', 'video', 'screen'].includes(b.kind) }),
+  F('Darken', 'dim', 'number', { hint: '0 – 1', step: 0.05, show: b => ['image', 'gif', 'video', 'screen'].includes(b.kind) }),
+  F('Screen X', 'screen.x', 'number', { show: b => b.kind === 'screen' }), F('Screen Y', 'screen.y', 'number', { show: b => b.kind === 'screen' }),
+  F('Width (0 = full)', 'screen.w', 'number', { show: b => b.kind === 'screen' }), F('Height', 'screen.h', 'number', { show: b => b.kind === 'screen' }),
+];
+const GRADS = {
+  'Spectrum': ['Spectrum'], 'Cyber Red': ['Cyber Red'], 'Vaporwave': ['Vaporwave'], 'Synthwave': ['Synthwave'], 'Ice': ['Ice'], 'Toxic': ['Toxic'],
+  'Heat': ['#5c0011', '#ff003c', '#ff7a00'], 'Sunset sun': ['#ffe66d', '#ff9f1c', '#ff2975', '#c2187a'],
+};
+const CLOCKS = ['HH:mm', 'HH:mm:ss', 'h:mm tt', 'dddd', 'ddd d MMM', 'dddd, d MMMM', 'd/M/yyyy', 'M/d/yyyy', 'yyyy-MM-dd'];
+
+const getK = (o, k) => k.split('.').reduce((a, p) => a?.[p], o);
+function setK(o, k, v) { const p = k.split('.'); let a = o; for (const x of p.slice(0, -1)) a = a[x] = a[x] || {}; a[p.at(-1)] = v; }
+
+function sensorOptions(cur) {
+  let g = '', out = '<option value="">— choose —</option>';
+  const keys = new Set();
+  for (const r of readings) {
+    if (r.group !== g) { if (g) out += '</optgroup>'; g = r.group; out += `<optgroup label="${esc(g)}">`; }
+    keys.add(r.key);
+    out += `<option value="${esc(r.key)}" ${r.key === cur ? 'selected' : ''}>${esc(r.label)} — ${fmt(r.value)} ${esc(r.unit)}</option>`;
+  }
+  if (g) out += '</optgroup>';
+  if (cur && !keys.has(cur)) out += `<option value="${esc(cur)}" selected>${esc(cur)} (no reading yet)</option>`;
+  return out;
+}
+
+function fieldHTML(f, obj) {
+  const v = getK(obj, f.key);
+  const id = 'p_' + f.key.replace('.', '_');
+  const wide = f.wide || ['sensor', 'font', 'media', 'clock', 'gradient'].includes(f.type) ? ' style="grid-column:1/-1"' : '';
+  let input;
+  switch (f.type) {
+    case 'section': return `<div class="sect">${f.label}</div>`;
+    case 'gradient': {
+      const txt = Array.isArray(v) ? v.join(', ') : '';
+      const preset = Array.isArray(v) && v.length === 1 && GRADS[v[0]] ? v[0] : (Object.keys(GRADS).find(k => GRADS[k].join(',') === (v || []).join(',')) || '');
+      input = `<div class="colorf"><select data-grad-preset="${f.key}"><option value="">${txt ? 'Custom' : 'None (use color)'}</option>${Object.keys(GRADS).map(k => `<option ${k === preset ? 'selected' : ''}>${k}</option>`).join('')}</select></div>
+        <input type="text" data-k="${f.key}" data-t="list" value="${esc(txt)}" placeholder="#ff0040, #00d0ff, …" style="margin-top:4px">`;
+      break;
+    }
+    case 'number': input = `<input type="number" id="${id}" data-k="${f.key}" data-t="number" step="${f.step || 1}" value="${v ?? 0}">`; break;
+    case 'check': return `<label class="check"${wide}><input type="checkbox" data-k="${f.key}" data-t="check" ${v ? 'checked' : ''}> ${f.label}</label>`;
+    case 'select': input = `<select data-k="${f.key}">${f.opts.map(o => { const [val, lab] = Array.isArray(o) ? o : [o, o]; return `<option value="${val}" ${val === v ? 'selected' : ''}>${lab}</option>`; }).join('')}</select>`; break;
+    case 'color': {
+      const hex = /^#[0-9a-f]{6}/i.test(v || '') ? v.slice(0, 7) : '#ffffff';
+      input = `<div class="colorf"><input type="color" data-pick="${f.key}" value="${hex}"><input type="text" data-k="${f.key}" value="${esc(v || '')}" placeholder="#rrggbb[aa]"></div>`; break;
+    }
+    case 'sensor': input = `<select data-k="${f.key}">${sensorOptions(v)}</select>`; break;
+    case 'font': input = `<select data-k="${f.key}"><option value="">Default (Go Medium)</option>${fonts.map(n => `<option ${n === v ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select>`; break;
+    case 'clock': input = `<input type="text" data-k="${f.key}" value="${esc(v || 'HH:mm')}" list="clockList"><datalist id="clockList">${CLOCKS.map(c => `<option value="${c}">`).join('')}</datalist>`; break;
+    case 'media': input = `<div class="colorf"><select data-k="${f.key}"><option value="">— none —</option>${media.map(m => `<option ${m === v ? 'selected' : ''}>${esc(m)}</option>`).join('')}</select><label class="btn small">Upload<input type="file" data-upload="${f.key}" hidden></label></div>`; break;
+    default: input = `<input type="text" data-k="${f.key}" value="${esc(v ?? '')}">`;
+  }
+  return `<label class="field"${wide}>${f.label}${f.hint ? ` <span class="muted">(${f.hint})</span>` : ''}${input}</label>`;
+}
+
+function renderProps() {
+  if (!T) return;
+  let target, form, title;
+  if (sel === 'bg') { target = T.background = T.background || { kind: 'color' }; form = BG_FORM.filter(f => !f.show || f.show(target)); title = 'Background'; }
+  else {
+    target = T.widgets.find(w => w.id === sel); if (!target) { sel = 'bg'; return renderProps(); }
+    title = (KIND_LABEL[target.kind] || target.kind) + ' properties';
+    form = [F('Name', 'name', 'text', { wide: true }), F('X', 'x', 'number'), F('Y', 'y', 'number'), ...(FORMS[target.kind] || []), F('Opacity', 'opacity', 'number', { step: 0.05, hint: '0 = solid' })];
+  }
+  $('#propsTitle').textContent = title;
+  $('#props').innerHTML = `<div class="pgrid">${form.map(f => fieldHTML(f, target)).join('')}</div>` +
+    (sel === 'bg' ? '' : '<p class="muted small">Ring & text X/Y are the centre (or the alignment edge); bars, graphs, images and rectangles use the top-left corner.</p>');
+  $('#props').oninput = $('#props').onchange = e => {
+    const el = e.target;
+    if (el.dataset.pick) { const t = $(`[data-k="${el.dataset.pick}"]`, $('#props')); const old = t.value; t.value = el.value + (old.length === 9 ? old.slice(7) : ''); setK(target, el.dataset.pick, t.value); return changed(); }
+    if (el.dataset.upload && e.type === 'change') return upload(el, target);
+    if (el.dataset.gradPreset !== undefined) {
+      if (e.type !== 'change') return;
+      const v = el.value ? [...GRADS[el.value]] : [];
+      setK(target, el.dataset.gradPreset, v.length ? v : undefined);
+      renderProps(); return changed();
+    }
+    const k = el.dataset.k; if (!k) return;
+    let v = el.dataset.t === 'check' ? el.checked : el.dataset.t === 'number' ? (el.value === '' ? 0 : +el.value)
+      : el.dataset.t === 'list' ? el.value.split(',').map(x => x.trim()).filter(Boolean) : el.value;
+    setK(target, k, v);
+    if (sel === 'bg' && k === 'kind' && e.type === 'change') renderProps();
+    changed(k === 'name' || k === 'sensor' || k === 'text');
+  };
+}
+
+async function upload(el, target) {
+  const f = el.files[0]; if (!f) return;
+  const fd = new FormData(); fd.append('file', f);
+  try {
+    toast('Uploading ' + f.name + '…');
+    const name = await api(`themes/${enc(edName)}/media`, { method: 'POST', body: fd });
+    media = await api(`themes/${enc(edName)}/media`) || [];
+    setK(target, el.dataset.upload, name);
+    if (sel === 'bg') { const ext = name.split('.').pop().toLowerCase(); target.kind = ext === 'gif' ? 'gif' : ['mp4', 'mov', 'webm', 'mkv', 'avi'].includes(ext) ? 'video' : 'image'; }
+    renderProps(); changed(); toast('Added ' + name);
+  } catch (e) { fail(e); }
+}
+
+// ---------- boot ----------
+pollState();
+setInterval(pollState, 1000);

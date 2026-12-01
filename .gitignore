@@ -1,0 +1,7 @@
+/dist/
+*.exe
+!cmd/**/*.syso
+*.test
+*.log
+/phosphor-dev/
+.DS_Store

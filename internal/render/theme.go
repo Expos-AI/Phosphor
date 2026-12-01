@@ -1,0 +1,225 @@
+// Package render turns a Theme plus live sensor readings into panel frames.
+package render
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// Theme is a screen layout. Coordinates are in a Width x Height design space
+// (480x480 for the Frozen Warframe Ultra) and are scaled to the panel.
+type Theme struct {
+	Name       string     `json:"name"`
+	Width      int        `json:"width"`
+	Height     int        `json:"height"`
+	Background Background `json:"background"`
+	Widgets    []Widget   `json:"widgets"`
+
+	// Dir is where the theme's media lives (not serialised).
+	Dir string `json:"-"`
+}
+
+type Background struct {
+	Kind   string  `json:"kind"`             // color | gradient | image | gif | video | screen
+	Color  string  `json:"color,omitempty"`  // solid colour / gradient start
+	Color2 string  `json:"color2,omitempty"` // gradient end
+	Angle  float64 `json:"angle,omitempty"`  // gradient direction, degrees
+	Media  string  `json:"media,omitempty"`  // file name inside the theme folder
+	Fit    string  `json:"fit,omitempty"`    // cover | contain | stretch
+	Dim    float64 `json:"dim,omitempty"`    // 0..1 darken media so widgets stay readable
+	Screen Rect    `json:"screen,omitempty"` // desktop region for kind=screen
+}
+
+type Rect struct {
+	X int `json:"x"`
+	Y int `json:"y"`
+	W int `json:"w"`
+	H int `json:"h"`
+}
+
+// Widget kinds: text, sensor, clock, bar, ring, graph, image, rect.
+type Widget struct {
+	ID      string  `json:"id"`
+	Kind    string  `json:"kind"`
+	Name    string  `json:"name,omitempty"`
+	Hidden  bool    `json:"hidden,omitempty"`
+	X       float64 `json:"x"`
+	Y       float64 `json:"y"`
+	W       float64 `json:"w,omitempty"`
+	H       float64 `json:"h,omitempty"`
+	Opacity float64 `json:"opacity,omitempty"` // 0 = fully opaque (default)
+
+	// Text-ish widgets: text, sensor, clock
+	Text     string  `json:"text,omitempty"`   // static text, or prefix template
+	Suffix   string  `json:"suffix,omitempty"` // appended after the value
+	Font     string  `json:"font,omitempty"`
+	Size     float64 `json:"size,omitempty"`
+	Color    string  `json:"color,omitempty"`
+	Align    string  `json:"align,omitempty"` // left | center | right (x is the anchor)
+	Shadow   bool    `json:"shadow,omitempty"`
+	Format   string  `json:"format,omitempty"` // clock pattern, e.g. "HH:mm"
+	Sensor   string  `json:"sensor,omitempty"`
+	Decimals int     `json:"decimals,omitempty"`
+	ShowUnit bool    `json:"showUnit,omitempty"`
+	Unit     string  `json:"unit,omitempty"` // override the sensor's unit text
+
+	// Gauges: bar, ring, graph
+	Min        float64 `json:"min,omitempty"`
+	Max        float64 `json:"max,omitempty"`
+	Color2     string  `json:"color2,omitempty"` // track / background
+	Color3     string  `json:"color3,omitempty"` // colour above Warn
+	Warn       float64 `json:"warn,omitempty"`   // 0 = never
+	Thickness  float64 `json:"thickness,omitempty"`
+	StartAngle float64 `json:"startAngle,omitempty"` // ring: degrees, 0 = 12 o'clock, clockwise
+	Sweep      float64 `json:"sweep,omitempty"`      // ring: arc length in degrees
+	Radius     float64 `json:"radius,omitempty"`     // bar corner radius / rect corner radius
+	Vertical   bool    `json:"vertical,omitempty"`   // bar fills bottom-up
+	History    int     `json:"history,omitempty"`    // graph: seconds shown
+
+	// Image widget
+	Media string `json:"media,omitempty"`
+
+	// Effects
+	Gradient []string `json:"gradient,omitempty"` // colour stops or a preset name; replaces Color
+	Spin     float64  `json:"spin,omitempty"`     // gradient flow / animation speed, cycles per second
+	Glow     float64  `json:"glow,omitempty"`     // neon glow radius in px (0 = off)
+	Chroma   float64  `json:"chroma,omitempty"`   // text: red/cyan split offset in px (glitch look)
+	Segments int      `json:"segments,omitempty"` // ring/bar: draw as N separate blocks
+	Gap      float64  `json:"gap,omitempty"`      // gap between segments (degrees for rings, px for bars)
+	Count    int      `json:"count,omitempty"`    // grid: line count, sun: band count, warp: star count
+	Rotate   float64  `json:"rotate,omitempty"`   // ring: spin the whole ring, degrees per second
+	Speed    float64  `json:"speed,omitempty"`    // rain / warp: base speed
+}
+
+// Animated reports whether any widget moves on its own and so needs the
+// higher refresh rate.
+func (t *Theme) Animated() bool {
+	for _, w := range t.Widgets {
+		if w.Hidden {
+			continue
+		}
+		if w.Spin != 0 || w.Rotate != 0 || w.Kind == "rain" || w.Kind == "warp" || (w.Kind == "clock" && strings.Contains(w.Format, "ss")) {
+			return true
+		}
+	}
+	return false
+}
+
+// Load reads theme.json from dir.
+func Load(dir string) (*Theme, error) {
+	b, err := os.ReadFile(filepath.Join(dir, "theme.json"))
+	if err != nil {
+		return nil, err
+	}
+	var t Theme
+	if err := json.Unmarshal(b, &t); err != nil {
+		return nil, fmt.Errorf("%s: %w", dir, err)
+	}
+	t.Dir = dir
+	t.Normalize()
+	return &t, nil
+}
+
+// Save writes theme.json atomically.
+func (t *Theme) Save() error {
+	if t.Dir == "" {
+		return fmt.Errorf("theme has no folder")
+	}
+	if err := os.MkdirAll(t.Dir, 0o755); err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(t, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := filepath.Join(t.Dir, "theme.json.tmp")
+	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, filepath.Join(t.Dir, "theme.json"))
+}
+
+// Normalize fills defaults so a hand-edited theme still renders.
+func (t *Theme) Normalize() {
+	if t.Width <= 0 {
+		t.Width = 480
+	}
+	if t.Height <= 0 {
+		t.Height = 480
+	}
+	if t.Background.Kind == "" {
+		t.Background.Kind = "color"
+	}
+	if t.Background.Color == "" {
+		t.Background.Color = "#0b0f17"
+	}
+	if t.Background.Fit == "" {
+		t.Background.Fit = "cover"
+	}
+	seen := map[string]bool{}
+	for i := range t.Widgets {
+		w := &t.Widgets[i]
+		if w.ID == "" || seen[w.ID] {
+			w.ID = fmt.Sprintf("w%d", i+1)
+			for seen[w.ID] {
+				w.ID += "x"
+			}
+		}
+		seen[w.ID] = true
+		if w.Size <= 0 {
+			w.Size = 28
+		}
+		if w.Color == "" {
+			w.Color = "#ffffff"
+		}
+		if w.Align == "" {
+			w.Align = "center"
+		}
+		if w.Kind == "ring" && w.Sweep == 0 {
+			w.Sweep = 270
+			if w.StartAngle == 0 {
+				w.StartAngle = -135
+			}
+		}
+		if (w.Kind == "bar" || w.Kind == "ring" || w.Kind == "graph") && w.Max == 0 {
+			w.Max = 100
+		}
+		if w.Thickness == 0 {
+			switch w.Kind {
+			case "scanlines":
+				w.Thickness = 3
+			case "brackets", "grid":
+				w.Thickness = 2
+			default:
+				w.Thickness = 14
+			}
+		}
+		if w.Kind == "sun" && w.W == 0 {
+			w.W = 220
+		}
+		if (w.Kind == "rain" || w.Kind == "warp") && (w.W == 0 || w.H == 0) {
+			w.X, w.Y, w.W, w.H = 0, 0, float64(t.Width), float64(t.Height)
+		}
+		if w.Kind == "graph" && w.History == 0 {
+			w.History = 60
+		}
+	}
+}
+
+// SafeMediaPath resolves a media name inside the theme dir, refusing escapes.
+func (t *Theme) SafeMediaPath(name string) (string, bool) {
+	if name == "" || t.Dir == "" || strings.ContainsAny(name, `/\`) || strings.Contains(name, "..") {
+		return "", false
+	}
+	return filepath.Join(t.Dir, name), true
+}
+
+// Clone deep-copies a theme.
+func (t *Theme) Clone() *Theme {
+	c := *t
+	c.Widgets = append([]Widget(nil), t.Widgets...)
+	return &c
+}

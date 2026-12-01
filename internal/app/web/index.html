@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Phosphor</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<aside class="side">
+  <div class="brand"><img class="logo" src="logo.png" alt=""><div><b>Phosphor</b><small id="ver"></small></div></div>
+  <nav>
+    <button data-tab="display" class="active"><i>◉</i>Display</button>
+    <button data-tab="editor"><i>✎</i>Theme editor</button>
+    <button data-tab="sensors"><i>≋</i>Sensors</button>
+    <button data-tab="settings"><i>⚙</i>Settings</button>
+    <button data-tab="log"><i>☰</i>Activity log</button>
+  </nav>
+  <div class="side-status" id="sideStatus"><span class="dot"></span><span class="txt">Starting…</span></div>
+</aside>
+
+<main>
+  <div id="banners"></div>
+
+  <!-- DISPLAY -->
+  <section id="tab-display" class="tab active">
+    <div class="display-grid">
+      <div class="card device-card">
+        <div class="device"><img id="livePreview" alt="Live panel preview"></div>
+        <div class="statline" id="statline"></div>
+        <div class="row gap">
+          <button id="btnPause" class="btn">Pause</button>
+          <button id="btnReconnect" class="btn">Reconnect</button>
+          <button id="btnRestartUsb" class="btn" title="Restarts the panel's USB device; if that's refused or the driver is broken, uninstalls it and scans for hardware changes, like you would in Device Manager">Repair USB device</button>
+        </div>
+      </div>
+      <div class="col">
+        <div class="card">
+          <h3>Screen</h3>
+          <label class="field">Brightness <span id="briVal"></span>
+            <input type="range" id="brightness" min="1" max="100"></label>
+          <label class="field">Vivid boost <span id="vivVal"></span> <span class="muted">(brighter mid-tones &amp; richer colour)</span>
+            <input type="range" id="vivid" min="0" max="100"></label>
+          <div class="field">Orientation
+            <div class="seg" id="orientation">
+              <button data-v="0">0°</button><button data-v="90">90°</button><button data-v="180">180°</button><button data-v="270">270°</button>
+            </div>
+          </div>
+          <div class="field">Theme transition
+            <div class="seg" id="transition">
+              <button data-v="glitch">Glitch</button><button data-v="fade">Fade</button><button data-v="slide">Slide</button><button data-v="wipe">Wipe</button><button data-v="none">Off</button>
+            </div>
+          </div>
+          <div class="row gap wrap">
+            <label class="check"><input type="checkbox" id="splash"> Boot animation when the panel connects</label>
+            <button class="btn small" id="btnSplash">Play it</button>
+          </div>
+        </div>
+        <div class="card grow">
+          <div class="row between"><h3>Themes</h3>
+            <div class="row gap"><button class="btn small" id="btnNewTheme">New</button><label class="btn small">Import<input type="file" id="importFile" accept=".zip" hidden></label></div>
+          </div>
+          <div class="gallery" id="gallery"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- EDITOR -->
+  <section id="tab-editor" class="tab">
+    <div class="ed-top card">
+      <select id="edTheme"></select>
+      <button class="btn small primary" id="edActivate">Show on panel</button>
+      <button class="btn small" id="edDuplicate">Duplicate</button>
+      <button class="btn small" id="edRename">Rename</button>
+      <button class="btn small" id="edExport">Export</button>
+      <button class="btn small danger" id="edDelete">Delete</button>
+      <span class="grow"></span>
+      <span class="muted" id="edSaved"></span>
+    </div>
+    <div class="ed-grid">
+      <div class="card ed-list">
+        <div class="row between"><h3>Layers</h3>
+          <div class="dropdown"><button class="btn small primary" id="addBtn">+ Add</button>
+            <div class="menu" id="addMenu">
+              <button data-kind="sensor">Sensor value</button><button data-kind="ring">Ring gauge</button>
+              <button data-kind="bar">Bar gauge</button><button data-kind="graph">History graph</button>
+              <button data-kind="clock">Clock / date</button><button data-kind="text">Text</button>
+              <button data-kind="image">Image</button><button data-kind="rect">Rectangle</button>
+              <hr><button data-kind="brackets">HUD corners</button><button data-kind="sun">Synthwave sun</button>
+              <button data-kind="grid">Neon grid floor</button><button data-kind="scanlines">Scanlines</button>
+              <hr><button data-kind="rain">Digital rain</button><button data-kind="warp">Warp starfield</button><button data-kind="orbit">Spinning ring</button>
+            </div></div>
+        </div>
+        <button class="layer bg" id="bgLayer">Background</button>
+        <div id="layers"></div>
+      </div>
+      <div class="card ed-canvas-card">
+        <div class="ed-canvas" id="edCanvas"><img id="edImg" alt=""><div id="edBoxes"></div></div>
+        <div class="muted center small">Drag to move · click again for the layer underneath · arrow keys nudge (Shift = 10px) · Delete removes</div>
+      </div>
+      <div class="card ed-props"><h3 id="propsTitle">Properties</h3><div id="props"></div></div>
+    </div>
+  </section>
+
+  <!-- SENSORS -->
+  <section id="tab-sensors" class="tab">
+    <div class="card">
+      <div class="row between"><h3>Live sensors</h3><input id="sensorSearch" placeholder="Filter…"></div>
+      <div id="providers" class="providers"></div>
+      <table class="sensors"><thead><tr><th>Sensor</th><th class="num">Value</th><th>Key (for themes)</th></tr></thead><tbody id="sensorRows"></tbody></table>
+    </div>
+  </section>
+
+  <!-- SETTINGS -->
+  <section id="tab-settings" class="tab">
+    <div class="settings-grid">
+      <div class="card">
+        <h3>Display</h3>
+        <label class="field">Refresh rate (sensor themes) <select id="s_fps"><option>2</option><option>5</option><option>10</option><option>15</option><option>20</option><option>30</option></select></label>
+        <label class="field">Refresh rate (GIF / video / screen) <select id="s_videoFps"><option>10</option><option>15</option><option>20</option><option>24</option><option>30</option></select></label>
+        <label class="field">JPEG quality <span id="qVal"></span><input type="range" id="s_quality" min="50" max="100"></label>
+        <label class="check"><input type="checkbox" id="s_fahrenheit"> Show temperatures in °F</label>
+      </div>
+      <div class="card">
+        <h3>Theme carousel</h3>
+        <label class="check"><input type="checkbox" id="s_carousel"> Cycle through themes</label>
+        <label class="field">Seconds per theme <input type="number" id="s_carouselSeconds" min="5" max="3600"></label>
+        <div class="field">Themes in rotation<div id="s_carouselThemes" class="checklist"></div></div>
+      </div>
+      <div class="card">
+        <h3>Night mode</h3>
+        <label class="check"><input type="checkbox" id="s_nightMode"> Dim the screen at night</label>
+        <div class="row gap"><label class="field">From <input type="time" id="s_nightStart"></label><label class="field">To <input type="time" id="s_nightEnd"></label></div>
+        <label class="field">Night brightness <span id="nbVal"></span><input type="range" id="s_nightBrightness" min="0" max="100"></label>
+      </div>
+      <div class="card">
+        <h3>Reliability</h3>
+        <label class="check"><input type="checkbox" id="s_allowDeviceReset"> Automatically repair the panel's USB device if it stops responding or its driver fails (restart, then uninstall + rescan)</label>
+        <p class="muted small" id="adminNote"></p>
+        <label class="check"><input type="checkbox" id="s_healthCheck"> Check every 5 minutes that the panel still answers (catches it silently falling back to its logo)</label>
+        <label class="check"><input type="checkbox" id="s_autostart"> Start with Windows (no UAC prompt)</label>
+        <label class="check"><input type="checkbox" id="s_verbose"> Detailed logging</label>
+      </div>
+      <div class="card wide">
+        <h3>Hardware sensors</h3>
+        <p class="muted small">Temperatures, clocks, power, voltages and fan/pump speeds come from the open-source <b>LibreHardwareMonitor</b> library plus its <b>PawnIO</b> driver. One click downloads the library from NuGet and the driver from its GitHub release (the only time Phosphor goes online).</p>
+        <div class="row gap setup-row"><button class="btn primary" id="btnSetup">Download &amp; set up sensors</button><span class="muted small" id="setupStatus"></span></div>
+        <div class="progress" id="setupBar"><div></div></div>
+        <label class="field">LibreHardwareMonitor folder or DLL <input id="s_lhmPath" placeholder="C:\Tools\LibreHardwareMonitor"></label>
+        <div class="muted small" id="lhmFound"></div>
+        <label class="field">ffmpeg.exe (for video backgrounds) <input id="s_ffmpegPath" placeholder="Auto: PATH, next to Phosphor, or TRCC's copy"></label>
+        <div class="muted small" id="ffFound"></div>
+      </div>
+      <div class="card wide row gap">
+        <button class="btn primary" id="saveSettings">Save settings</button>
+        <button class="btn" id="openData">Open data folder</button>
+        <button class="btn" id="restoreThemes" title="Puts every built-in theme back to its original design; your own themes are kept">Restore built-in themes</button>
+        <span class="muted" id="settingsSaved"></span>
+      </div>
+    </div>
+  </section>
+
+  <!-- LOG -->
+  <section id="tab-log" class="tab">
+    <div class="card">
+      <div class="row between"><h3>Activity log</h3><button class="btn small" id="openLogs">Open log folder</button></div>
+      <div class="log" id="log"></div>
+    </div>
+  </section>
+</main>
+<div id="toast"></div>
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,42 @@
+name: Bug report
+description: Something isn't working (screen stuck, sensors missing, crash…)
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! The log file is the most useful thing you can attach. It records every connection step and recovery.
+  - type: input
+    id: cooler
+    attributes:
+      label: Cooler model
+      placeholder: e.g. Frozen Warframe 360 Ultra ARGB
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Phosphor version
+      description: Shown under the logo in the app (e.g. v1.3.1)
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you saw on the screen and in the app (the status line under the preview helps).
+    validations:
+      required: true
+  - type: textarea
+    id: devmgr
+    attributes:
+      label: Device Manager
+      description: Does USBDISPLAY show a warning? Any "Unknown USB Device (Port Reset Failed)"? Screenshots welcome.
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: |
+        Attach or paste `%APPDATA%\Phosphor\logs\phosphor.log` (Activity log page → Open log folder).
+        It contains your Windows username in file paths; edit it out if you like.
+      render: text

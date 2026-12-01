@@ -1,0 +1,429 @@
+//go:build windows
+
+package sensors
+
+import (
+	"bufio"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+	"unicode/utf16"
+
+	"github.com/Expos-AI/phosphor/internal/logx"
+)
+
+// The sidecar loads LibreHardwareMonitorLib.dll (MPL-2.0, the same library
+// behind LibreHardwareMonitor) inside Windows PowerShell and prints one JSON
+// line per request. Running it out-of-process means a driver/library hiccup
+// can never take the LCD loop down with it; it's simply restarted.
+const lhmScript = `
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$dll = $env:FP_LHM_DLL
+$global:fpDir = Split-Path -Parent $dll
+Get-ChildItem -Path $global:fpDir -Filter *.dll | ForEach-Object {
+  try { Unblock-File -Path $_.FullName -ErrorAction SilentlyContinue } catch {}
+}
+# Without an app.config there are no binding redirects, so a dependency that
+# asks for System.Memory 4.0.1.2 while 4.0.2.0 sits in the folder would fail.
+# Resolve every request by simple name from the library folder instead.
+# (Written in C# so it also works when the runtime resolves on a worker
+# thread, where a PowerShell script block would have no runspace.)
+Add-Type -TypeDefinition @"
+using System; using System.IO; using System.Reflection;
+public static class FpResolver {
+  static string dir;
+  public static void Install(string d) { dir = d; AppDomain.CurrentDomain.AssemblyResolve += OnResolve; }
+  static Assembly OnResolve(object s, ResolveEventArgs e) {
+    string p = Path.Combine(dir, new AssemblyName(e.Name).Name + ".dll");
+    return File.Exists(p) ? Assembly.LoadFrom(p) : null;
+  }
+}
+"@
+[FpResolver]::Install($global:fpDir)
+try {
+  $asm = [Reflection.Assembly]::LoadFrom($dll)
+} catch {
+  [Console]::Error.WriteLine('FPERR: cannot load ' + $dll + ': ' + $_.Exception.Message)
+  exit 3
+}
+$fw = ''
+try {
+  $tfa = $asm.GetCustomAttributes([Runtime.Versioning.TargetFrameworkAttribute], $false) | Select-Object -First 1
+  if ($tfa) { $fw = $tfa.FrameworkName }
+} catch {
+  # A .NET 5+ build can't even have its attributes read here (it needs System.Runtime 5+).
+  if ($_.Exception.Message -match 'System\.Runtime, Version=([0-9]+)') { $fw = '.NETCoreApp ' + $matches[1] }
+}
+if ($fw -and $fw -notlike '.NETFramework*' -and $fw -notlike '.NETStandard*') {
+  [Console]::Error.WriteLine('FPERR: the installed LibreHardwareMonitorLib.dll is the ' + $fw + ' build, which Windows PowerShell cannot load. Click Repair / "Download & set up sensors" to get the compatible build.')
+  exit 4
+}
+try {
+  $c = New-Object LibreHardwareMonitor.Hardware.Computer
+} catch {
+  $ex = $_.Exception
+  while ($ex.InnerException) { $ex = $ex.InnerException }
+  if ($ex -is [Reflection.ReflectionTypeLoadException]) { $ex = $ex.LoaderExceptions | Select-Object -First 1 }
+  [Console]::Error.WriteLine('FPERR: could not start the sensor library: ' + $ex.Message)
+  exit 5
+}
+$c.IsCpuEnabled = $true; $c.IsGpuEnabled = $true; $c.IsMemoryEnabled = $true
+$c.IsMotherboardEnabled = $true; $c.IsStorageEnabled = $true; $c.IsControllerEnabled = $true; $c.IsNetworkEnabled = $true
+try { $c.Open() } catch {
+  [Console]::Error.WriteLine('FPERR: the sensor library failed to open the hardware: ' + $_.Exception.Message)
+  exit 6
+}
+[Console]::Out.WriteLine('READY')
+[Console]::Out.Flush()
+function Emit($hw, $list) {
+  foreach ($s in $hw.Sensors) {
+    if ($s.Value -ne $null) {
+      [void]$list.Add([ordered]@{ id = $s.Identifier.ToString(); n = $s.Name; h = $hw.Name; ht = $hw.HardwareType.ToString(); t = $s.SensorType.ToString(); v = [double]$s.Value })
+    }
+  }
+  foreach ($sub in $hw.SubHardware) { Emit $sub $list }
+}
+while ($true) {
+  $line = [Console]::In.ReadLine()
+  if ($line -eq $null) { break }
+  $list = New-Object System.Collections.ArrayList
+  foreach ($h in $c.Hardware) { $h.Update(); foreach ($s in $h.SubHardware) { $s.Update() } }
+  foreach ($h in $c.Hardware) { Emit $h $list }
+  [Console]::Out.WriteLine((ConvertTo-Json -Compress -Depth 3 -InputObject @($list)))
+  [Console]::Out.Flush()
+}
+$c.Close()
+`
+
+// LHM provides temperatures, clocks, power and fan speeds.
+type LHM struct {
+	dllHint func() string
+
+	mu      sync.Mutex
+	status  string
+	dll     string
+	last    []Reading
+	reqs    chan chan []lhmSensor
+	attempt int
+	kick    chan struct{}
+	paused  bool
+}
+
+// SetPaused stops the sidecar (releasing its DLLs so they can be replaced)
+// or lets it start again.
+func (l *LHM) SetPaused(p bool) {
+	l.mu.Lock()
+	l.paused = p
+	l.mu.Unlock()
+	l.Restart()
+}
+
+func (l *LHM) isPaused() bool { l.mu.Lock(); defer l.mu.Unlock(); return l.paused }
+
+func NewLHM(dllHint func() string) *LHM {
+	return &LHM{dllHint: dllHint, status: "not started", reqs: make(chan chan []lhmSensor), kick: make(chan struct{}, 1)}
+}
+
+// Restart stops the sidecar and starts a fresh one right away (after the
+// library was replaced or the driver was installed).
+func (l *LHM) Restart() {
+	select {
+	case l.kick <- struct{}{}:
+	default:
+	}
+}
+
+var errKicked = errors.New("restart requested")
+
+// cleanPSError turns PowerShell's CLIXML error stream into readable text.
+func cleanPSError(s string) string {
+	if i := strings.Index(s, "FPERR: "); i >= 0 {
+		s = s[i+7:]
+		if j := strings.IndexAny(s, "\r\n"); j >= 0 {
+			s = s[:j]
+		}
+		return strings.TrimSpace(s)
+	}
+	if strings.Contains(s, "<Objs") {
+		var parts []string
+		for _, m := range psErrRe.FindAllStringSubmatch(s, -1) {
+			parts = append(parts, strings.NewReplacer("_x000D_", "", "_x000A_", " ", "&lt;", "<", "&gt;", ">", "&amp;", "&").Replace(m[1]))
+		}
+		s = strings.Join(parts, "")
+	}
+	s = strings.Join(strings.Fields(s), " ")
+	if len(s) > 400 {
+		s = s[:400] + "…"
+	}
+	return s
+}
+
+var psErrRe = regexp.MustCompile(`<S S="Error">(.*?)</S>`)
+
+func (l *LHM) Name() string { return "LibreHardwareMonitor" }
+
+func (l *LHM) Status() string { l.mu.Lock(); defer l.mu.Unlock(); return l.status }
+
+func (l *LHM) setStatus(s string) {
+	l.mu.Lock()
+	if l.status != s {
+		logx.Info("sensors: LibreHardwareMonitor: %s", s)
+	}
+	l.status = s
+	l.mu.Unlock()
+}
+
+// FindLHM looks for LibreHardwareMonitorLib.dll in the usual places.
+func FindLHM(hint string) string {
+	var cands []string
+	if hint != "" {
+		if filepath.Ext(hint) == "" {
+			hint = filepath.Join(hint, "LibreHardwareMonitorLib.dll")
+		}
+		cands = append(cands, hint)
+	}
+	if exe, err := os.Executable(); err == nil {
+		d := filepath.Dir(exe)
+		cands = append(cands, filepath.Join(d, "lhm", "LibreHardwareMonitorLib.dll"), filepath.Join(d, "LibreHardwareMonitorLib.dll"))
+	}
+	for _, env := range []string{"ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"} {
+		if v := os.Getenv(env); v != "" {
+			cands = append(cands, filepath.Join(v, "LibreHardwareMonitor", "LibreHardwareMonitorLib.dll"))
+		}
+	}
+	if v := os.Getenv("APPDATA"); v != "" { // where the one-click setup puts it
+		base := filepath.Join(v, "Phosphor", "lhm")
+		cands = append(cands, filepath.Join(v, "FrostPanel", "lhm", "LibreHardwareMonitorLib.dll")) // pre-rename installs
+		cands = append(cands, filepath.Join(base, "LibreHardwareMonitorLib.dll"))
+		if subs, err := os.ReadDir(base); err == nil {
+			for _, d := range subs {
+				if d.IsDir() {
+					cands = append(cands, filepath.Join(base, d.Name(), "LibreHardwareMonitorLib.dll"))
+				}
+			}
+		}
+	}
+	for _, c := range cands {
+		if st, err := os.Stat(c); err == nil && !st.IsDir() {
+			return c
+		}
+	}
+	return ""
+}
+
+func (l *LHM) Start(ctx context.Context) error {
+	go l.supervise(ctx)
+	return nil
+}
+
+func (l *LHM) supervise(ctx context.Context) {
+	backoff := 2 * time.Second
+	for ctx.Err() == nil {
+		if l.isPaused() {
+			l.setStatus("paused while the sensor library is updated")
+			select {
+			case <-ctx.Done():
+				return
+			case <-l.kick:
+			case <-time.After(time.Second):
+			}
+			continue
+		}
+		dll := FindLHM(l.dllHint())
+		if dll == "" {
+			l.setStatus("LibreHardwareMonitorLib.dll not found — temperatures, clocks and fan speeds are unavailable (see Settings)")
+			select {
+			case <-ctx.Done():
+				return
+			case <-l.kick:
+			case <-time.After(5 * time.Second):
+			}
+			continue
+		}
+		l.mu.Lock()
+		l.dll = dll
+		l.mu.Unlock()
+		started := time.Now()
+		// Windows PowerShell loads the .NET Framework build; PowerShell 7
+		// (pwsh), if installed, is tried for the .NET 8+ builds.
+		shells := []string{"powershell.exe"}
+		if p, err := exec.LookPath("pwsh.exe"); err == nil {
+			shells = append(shells, p)
+		}
+		shell := shells[l.attempt%len(shells)]
+		err := l.runOnce(ctx, dll, shell)
+		if ctx.Err() != nil {
+			return
+		}
+		if errors.Is(err, errKicked) {
+			l.setStatus("restarting")
+			backoff = 2 * time.Second
+			continue
+		}
+		if err != nil {
+			l.attempt++
+		}
+		l.setStatus(fmt.Sprintf("stopped: %v (restarting)", err))
+		if time.Since(started) > time.Minute {
+			backoff = 2 * time.Second
+		}
+		if !sleep(ctx, backoff) {
+			return
+		}
+		if backoff < time.Minute {
+			backoff *= 2
+		}
+	}
+}
+
+func encodePS(s string) string {
+	u := utf16.Encode([]rune(s))
+	b := make([]byte, len(u)*2)
+	for i, c := range u {
+		b[2*i], b[2*i+1] = byte(c), byte(c>>8)
+	}
+	return base64.StdEncoding.EncodeToString(b)
+}
+
+func (l *LHM) runOnce(ctx context.Context, dll, shell string) error {
+	cctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := exec.CommandContext(cctx, shell, "-NoLogo", "-NoProfile", "-NonInteractive",
+		"-ExecutionPolicy", "Bypass", "-EncodedCommand", encodePS(lhmScript))
+	cmd.Env = append(os.Environ(), "FP_LHM_DLL="+dll)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000} // CREATE_NO_WINDOW
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	var stderr limitedBuf
+	cmd.Stderr = &stderr
+	l.setStatus("starting (" + dll + ")")
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	defer func() { stdin.Close(); _ = cmd.Wait() }()
+
+	lines := make(chan string, 1)
+	go func() {
+		sc := bufio.NewScanner(stdout)
+		sc.Buffer(make([]byte, 1<<20), 8<<20)
+		for sc.Scan() {
+			lines <- sc.Text()
+		}
+		close(lines)
+	}()
+	select {
+	case ln, ok := <-lines:
+		if !ok || ln != "READY" {
+			return fmt.Errorf("sidecar failed to start: %s", cleanPSError(stderr.String()))
+		}
+	case <-time.After(45 * time.Second):
+		return fmt.Errorf("sidecar start timed out")
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	l.setStatus("ok")
+	for {
+		var reply chan []lhmSensor
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-l.kick:
+			return errKicked
+		case reply = <-l.reqs:
+		}
+		if _, err := io.WriteString(stdin, "\n"); err != nil {
+			close(reply)
+			return err
+		}
+		select {
+		case ln, ok := <-lines:
+			if !ok {
+				close(reply)
+				return fmt.Errorf("sidecar exited: %s", cleanPSError(stderr.String()))
+			}
+			var rows []lhmSensor
+			if err := json.Unmarshal([]byte(ln), &rows); err != nil {
+				close(reply)
+				return fmt.Errorf("bad sidecar output: %v", err)
+			}
+			reply <- rows
+		case <-time.After(10 * time.Second):
+			close(reply)
+			return fmt.Errorf("sidecar stopped answering")
+		}
+	}
+}
+
+// Poll asks the sidecar for fresh values without ever blocking the hub for
+// long; if it's busy or down, the previous values are reused briefly.
+func (l *LHM) Poll() []Reading {
+	reply := make(chan []lhmSensor, 1)
+	select {
+	case l.reqs <- reply:
+	case <-time.After(50 * time.Millisecond):
+		return l.cached()
+	}
+	select {
+	case rows, ok := <-reply:
+		if ok {
+			r := mapLHM(rows)
+			l.mu.Lock()
+			l.last = r
+			l.mu.Unlock()
+			return r
+		}
+	case <-time.After(1500 * time.Millisecond):
+	}
+	return l.cached()
+}
+
+func (l *LHM) cached() []Reading {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.last
+}
+
+type limitedBuf struct {
+	mu sync.Mutex
+	b  []byte
+}
+
+func (w *limitedBuf) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.b = append(w.b, p...)
+	if len(w.b) > 4096 {
+		w.b = w.b[len(w.b)-4096:]
+	}
+	return len(p), nil
+}
+
+func (w *limitedBuf) String() string { w.mu.Lock(); defer w.mu.Unlock(); return string(w.b) }
+
+func sleep(ctx context.Context, d time.Duration) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(d):
+		return true
+	}
+}

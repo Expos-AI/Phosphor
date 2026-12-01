@@ -1,0 +1,64 @@
+//go:build !windows
+
+// Development harness: runs the full app against a simulated panel and
+// simulated sensors so the UI and renderer can be exercised off Windows.
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/Expos-AI/phosphor/internal/app"
+	"github.com/Expos-AI/phosphor/internal/logx"
+	"github.com/Expos-AI/phosphor/internal/panel"
+	"github.com/Expos-AI/phosphor/internal/render"
+	"github.com/Expos-AI/phosphor/internal/sensors"
+)
+
+type devPlatform struct{ auto bool }
+
+func (devPlatform) IsAdmin() bool                  { return true }
+func (devPlatform) ConflictingProcesses() []string { return nil }
+func (devPlatform) CloseConflicting() error        { return nil }
+func (d *devPlatform) Autostart() bool             { return d.auto }
+func (d *devPlatform) SetAutostart(on bool) error  { d.auto = on; return nil }
+func (devPlatform) OpenPath(string) error          { return nil }
+
+func main() {
+	port := flag.Int("port", 8790, "UI port")
+	data := flag.String("data", filepath.Join(os.TempDir(), "phosphor-dev"), "data dir")
+	flag.Parse()
+	_ = logx.Init(filepath.Join(*data, "logs"), true)
+
+	fake := panel.NewFake()
+	link := panel.NewLink(fake, panel.Options{AllowDeviceReset: true})
+	hub := sensors.NewHub(time.Second, sensors.NewFake())
+	a, err := app.New(*data, link, hub, render.NewFonts("/usr/share/fonts/truetype"), &devPlatform{})
+	if err != nil {
+		panic(err)
+	}
+	srv, err := app.NewServer(a, *port)
+	if err != nil {
+		panic(err)
+	}
+	ctx := context.Background()
+	go hub.Run(ctx)
+	go link.Run(ctx)
+	go a.Run(ctx)
+	// What the simulated panel last received (already wire-rotated).
+	go http.ListenAndServe(fmt.Sprintf("127.0.0.1:%d", *port+1), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p, n := fake.Snapshot()
+		w.Header().Set("X-Frames", fmt.Sprint(n))
+		w.Header().Set("Content-Type", "image/jpeg")
+		w.Write(p)
+	}))
+	fmt.Println(srv.URL)
+	if err := srv.Serve(); err != nil {
+		panic(err)
+	}
+}

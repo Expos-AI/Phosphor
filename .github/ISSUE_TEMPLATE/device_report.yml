@@ -1,0 +1,37 @@
+name: Device report
+description: Tell us whether Phosphor works with your cooler
+labels: [device]
+body:
+  - type: input
+    id: cooler
+    attributes:
+      label: Cooler model
+    validations:
+      required: true
+  - type: input
+    id: hwid
+    attributes:
+      label: Hardware ID
+      description: Device Manager → USBDISPLAY → Properties → Details → Hardware Ids (e.g. USB\VID_87AD&PID_70DB)
+    validations:
+      required: true
+  - type: input
+    id: profile
+    attributes:
+      label: Panel line from the Display page
+      description: The line under the preview, e.g. "PM=6 SUB=1 480x480 JPEG mount=180°"
+  - type: dropdown
+    id: works
+    attributes:
+      label: Does it work?
+      options:
+        - Yes, perfectly
+        - Yes, but the image is rotated/mirrored or the wrong size
+        - It connects but the screen stays on the logo
+        - It doesn't find the panel
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes / photo of the screen
