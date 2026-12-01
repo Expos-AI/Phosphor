@@ -44,7 +44,7 @@ jobs:
           sha256sum Phosphor.exe Phosphor-windows-x64.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: Phosphor-windows-x64
           path: |
