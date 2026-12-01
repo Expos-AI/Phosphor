@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 	"unicode/utf16"
 	"unsafe"
 
@@ -21,8 +22,41 @@ import (
 
 const taskName = "Phosphor"
 
-// conflicting are TRCC's processes; any of them holds the panel's WinUSB handle.
-var conflicting = []string{"trcc.exe", "usblcdnew.exe", "usblcd.exe"}
+// conflictCache remembers which vendor programs matter for the screens
+// that are plugged in (TRCC for Thermalright, CAM for NZXT, iCUE for Corsair).
+var conflictCache struct {
+	sync.Mutex
+	at    time.Time
+	names []string
+}
+
+func (w winPlatform) conflicting() []string {
+	conflictCache.Lock()
+	defer conflictCache.Unlock()
+	if time.Since(conflictCache.at) < 5*time.Second && conflictCache.names != nil {
+		return conflictCache.names
+	}
+	seen := map[string]bool{}
+	var names []string
+	if refs, err := w.backend.Find(); err == nil {
+		for _, r := range refs {
+			if r.Model == nil {
+				continue
+			}
+			for _, c := range r.Model.Conflicts {
+				if !seen[c] {
+					seen[c] = true
+					names = append(names, c)
+				}
+			}
+		}
+	}
+	if len(names) == 0 { // nothing plugged in yet: assume Thermalright
+		names = []string{"trcc.exe", "usblcdnew.exe", "usblcd.exe"}
+	}
+	conflictCache.at, conflictCache.names = time.Now(), names
+	return names
+}
 
 type winPlatform struct {
 	backend panel.Backend
@@ -59,9 +93,10 @@ func processes() map[uint32]string {
 	return out
 }
 
-func (winPlatform) ConflictingProcesses() []string {
+func (w winPlatform) ConflictingProcesses() []string {
 	seen := map[string]bool{}
 	var names []string
+	conflicting := w.conflicting()
 	for _, n := range processes() {
 		for _, c := range conflicting {
 			if strings.EqualFold(n, c) && !seen[c] {
@@ -73,8 +108,9 @@ func (winPlatform) ConflictingProcesses() []string {
 	return names
 }
 
-func (winPlatform) CloseConflicting() error {
+func (w winPlatform) CloseConflicting() error {
 	var errs []string
+	conflicting := w.conflicting()
 	for pid, n := range processes() {
 		for _, c := range conflicting {
 			if !strings.EqualFold(n, c) {

@@ -1,15 +1,21 @@
-## Phosphor 1.3.3 (beta)
+## Phosphor 1.4.0 (beta)
 
-Tested on the Frozen Warframe 360 Ultra ARGB (`87AD:70DB`). Other 87AD:70DB coolers should work, [let me know](https://github.com/Expos-AI/phosphor/issues/new?template=device_report.yml) if yours does.
+Phosphor now drives screens from more than one brand.
 
-**Install:** close TRCC and turn off its autostart, unzip `Phosphor-windows-x64.zip`, run `Phosphor.exe` (SmartScreen: More info > Run anyway, it's not signed). Click Set up automatically for sensors, then turn on Start with Windows in Settings.
+**New screens** (all untested so far, please [report how yours does](https://github.com/Expos-AI/phosphor/issues/new?template=device_report.yml)):
+- Thermalright HID panels (0416:5302): Trofeo Vision, AS120/BA120 Vision, Assassin Spirit 120 Vision, HID versions of the Frozen Warframe, Elite Vision, LC5
+- Thermalright F5 panels: TARAN ARMS (0418:5303/5304), Elite Vision 360 (0416:5406)
+- Thermalright LY panels: Trofeo Vision 9.16 (0416:5408/5409)
+- Thermalright drive-type panels (87CD:70DB, 0402:3922): Frozen Horizon Pro, Frozen Magic Pro, Frozen Vision V2, Core Vision, AK120/AX120/PA120 Digital and more
+- NZXT Kraken Z53/Z63/Z73, Kraken 2023 and Elite 2023, Kraken Plus 2024 and Elite RGB 2024
+- Corsair iCUE Elite LCD and LCD upgrade kit, iCUE LINK LCD, XC7 RGB Elite LCD
 
-Updating from an older version or FrostPanel: just run the new exe, settings carry over.
+**Other changes**
+- Phosphor picks the right driver automatically from the USB ID
+- The "close the other app" banner now knows about NZXT CAM and iCUE, depending on which screen is plugged in
+- Automatic USB repair stays Thermalright-only; other brands just reconnect
 
-### Changes
-- Updated golang.org/x/image to v0.48.0 (fixes CVE-2026-46599 and a TIFF out-of-memory bug; Phosphor doesn't read TIFFs but no point shipping it)
-- Cleaned up wording in the app
-- Builds with Go 1.26
+**Install:** close your cooler's own app (TRCC, NZXT CAM or iCUE), unzip `Phosphor-windows-x64.zip`, run `Phosphor.exe` (SmartScreen: More info > Run anyway, it's not signed). Click Set up automatically for sensors, then turn on Start with Windows in Settings. Updating: just run the new exe, settings carry over.
 
 ### Features
 - Auto-repairing USB connection: retries, pipe reset, device restart, and the uninstall/rescan fix as a last resort. Fixes driver errors after cold boot, health check every 5 min, reconnects after sleep.

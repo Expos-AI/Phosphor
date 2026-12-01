@@ -19,7 +19,7 @@ import (
 	"github.com/Expos-AI/phosphor/internal/sensors"
 )
 
-const Version = "1.3.3"
+const Version = "1.4.0"
 
 // Platform is the OS-specific glue the app needs.
 type Platform interface {
@@ -501,9 +501,14 @@ func (a *App) Run(ctx context.Context) {
 			render.Brightness(out, effectiveBrightness(cfg, start))
 			var payload []byte
 			var err error
-			if prof.JPEG {
+			switch prof.Format {
+			case panel.FormatJPEG:
 				payload, err = render.EncodeJPEG(out, cfg.Quality, panel.MaxFrameBytes)
-			} else {
+			case panel.FormatRGBX:
+				payload = render.EncodeRGBX(out)
+			case panel.FormatQ565:
+				payload = render.EncodeQ565(out)
+			default:
 				payload = render.EncodeRGB565(out, prof.BigEndian)
 			}
 			if err != nil {

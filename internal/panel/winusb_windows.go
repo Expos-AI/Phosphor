@@ -51,9 +51,9 @@ const (
 	cmRemoveNoRestart   = 0x00000002
 )
 
-// WinUSB is the Windows backend. The panel is bound to Microsoft's in-box
-// WinUSB driver (Device Manager shows "USBDISPLAY", manufacturer "WinUsb
-// Device"), so no extra driver or DLL is needed.
+// WinUSB is the Windows backend. Despite the name it covers every bus a
+// supported screen can be on: WinUSB, HID and USB mass storage, all through
+// drivers that ship with Windows.
 type WinUSB struct{}
 
 func NewBackend() Backend { return WinUSB{} }
@@ -62,13 +62,14 @@ func (WinUSB) Find() ([]DeviceRef, error) {
 	// Enumerate device nodes rather than interfaces: a panel whose driver
 	// failed to start (yellow warning in Device Manager) has no interface,
 	// and we need to see it to repair it.
-	want := strings.ToUpper(fmt.Sprintf("VID_%04X&PID_%04X", VendorID, ProductID))
 	set, err := windows.SetupDiGetClassDevsEx(nil, "USB", 0, windows.DIGCF_ALLCLASSES|windows.DIGCF_PRESENT, 0, "")
 	if err != nil {
 		return nil, err
 	}
 	defer set.Close()
 	var out []DeviceRef
+	children := map[string][]string{} // VID/PID -> interface instance ids
+	var disks map[string]string
 	for i := 0; ; i++ {
 		data, err := set.EnumDeviceInfo(i)
 		if err != nil {
@@ -78,10 +79,22 @@ func (WinUSB) Find() ([]DeviceRef, error) {
 			continue
 		}
 		id, err := set.DeviceInstanceID(data)
-		if err != nil || !strings.Contains(strings.ToUpper(id), want) {
+		if err != nil {
 			continue
 		}
-		ref := DeviceRef{InstanceID: id}
+		vid, pid, ok := ParseUSBID(id)
+		if !ok {
+			continue
+		}
+		m := Lookup(vid, pid)
+		if m == nil {
+			continue
+		}
+		if strings.Contains(strings.ToUpper(id), "&MI_") {
+			children[m.HardwareID()] = append(children[m.HardwareID()], id)
+			continue
+		}
+		ref := DeviceRef{InstanceID: id, Model: m}
 		var st, prob uint32
 		if windows.CM_Get_DevNode_Status(&st, &prob, data.DevInst, 0) == nil && st&dnHasProblem != 0 {
 			ref.Problem = prob
@@ -89,17 +102,72 @@ func (WinUSB) Find() ([]DeviceRef, error) {
 				ref.Problem = 999
 			}
 		}
-		if paths, err := windows.CM_Get_Device_Interface_List(id, &guidUSBDevice, windows.CM_GET_DEVICE_INTERFACE_LIST_PRESENT); err == nil {
-			for _, p := range paths {
-				if p != "" {
-					ref.Path = p
-					break
-				}
+		switch m.Bus {
+		case BusWinUSB:
+			ref.Path = usbDevicePath(id)
+		case BusHID, BusHIDBulk:
+			ref.HIDPath = first(hidPaths(vid, pid))
+		case BusHIDOrWinUSB:
+			if ref.HIDPath = first(hidPaths(vid, pid)); ref.HIDPath == "" {
+				ref.Path = usbDevicePath(id)
 			}
+		case BusSCSI:
+			if disks == nil {
+				disks = scsiDisks()
+			}
+			ref.Path = disks[strings.ToUpper(id)]
 		}
 		out = append(out, ref)
 	}
+	// NZXT: the image pipe is a WinUSB interface on a child node.
+	for i := range out {
+		if out[i].Model.Bus != BusHIDBulk {
+			continue
+		}
+		for _, child := range children[out[i].Model.HardwareID()] {
+			if p := winusbInterfacePath(child); p != "" {
+				out[i].BulkPath = p
+				break
+			}
+		}
+	}
 	return out, nil
+}
+
+func first(s []string) string {
+	if len(s) == 0 {
+		return ""
+	}
+	return s[0]
+}
+
+func usbDevicePath(instance string) string {
+	paths, err := windows.CM_Get_Device_Interface_List(instance, &guidUSBDevice, windows.CM_GET_DEVICE_INTERFACE_LIST_PRESENT)
+	if err == nil {
+		for _, p := range paths {
+			if p != "" {
+				return p
+			}
+		}
+	}
+	return winusbInterfacePath(instance)
+}
+
+// winusbInterfacePath finds a WinUSB interface published under a device's
+// registry key (DeviceInterfaceGUIDs).
+func winusbInterfacePath(instance string) string {
+	for _, g := range interfaceGUIDs(instance) {
+		paths, err := windows.CM_Get_Device_Interface_List(instance, &g, windows.CM_GET_DEVICE_INTERFACE_LIST_PRESENT)
+		if err != nil {
+			continue
+		}
+		for _, p := range paths {
+			if p != "" {
+				return p
+			}
+		}
+	}
+	return ""
 }
 
 // \\?\usb#vid_87ad&pid_70db#0596...#{guid} -> USB\VID_87AD&PID_70DB\0596...
@@ -116,21 +184,46 @@ func instanceFromPath(p string) string {
 }
 
 func (b WinUSB) Open(ref DeviceRef) (Transport, error) {
+	bus := BusWinUSB
+	if ref.Model != nil {
+		bus = ref.Model.Bus
+	}
+	switch bus {
+	case BusSCSI:
+		if ref.Path == "" {
+			return nil, errors.New("the screen's drive hasn't appeared in Windows yet")
+		}
+		return openSCSI(ref.Path)
+	case BusHID:
+		return openHID(hidPaths(ref.Model.VID, ref.Model.PID), 1)
+	case BusHIDOrWinUSB:
+		if ref.HIDPath != "" {
+			return openHID(hidPaths(ref.Model.VID, ref.Model.PID), 1)
+		}
+	case BusHIDBulk:
+		if ref.BulkPath == "" {
+			return nil, errors.New("the screen's image interface isn't available (close the vendor's software, or replug the cooler)")
+		}
+		h, err := openHID(hidPaths(ref.Model.VID, ref.Model.PID), 1)
+		if err != nil {
+			return nil, err
+		}
+		bt, err := openPath(ref.BulkPath)
+		if err != nil {
+			h.Close()
+			return nil, err
+		}
+		return &hidBulk{hid: h, bulk: bt}, nil
+	}
 	t, err := openPath(ref.Path)
 	if err == nil {
 		return t, nil
 	}
 	// Some WinUSB installs only accept the driver-specific interface GUID
 	// published under the device's registry key.
-	for _, g := range interfaceGUIDs(ref.InstanceID) {
-		paths, lerr := windows.CM_Get_Device_Interface_List(ref.InstanceID, &g, windows.CM_GET_DEVICE_INTERFACE_LIST_PRESENT)
-		if lerr != nil {
-			continue
-		}
-		for _, p := range paths {
-			if t, err2 := openPath(p); err2 == nil {
-				return t, nil
-			}
+	if p := winusbInterfacePath(ref.InstanceID); p != "" {
+		if t, err2 := openPath(p); err2 == nil {
+			return t, nil
 		}
 	}
 	return nil, err
@@ -245,7 +338,7 @@ func (t *winusbTransport) ResetPipes() error {
 	if t.closed {
 		return nil
 	}
-	for _, ep := range []byte{EPOut, EPIn} {
+	for ep := range t.timeouts {
 		procAbortPipe.Call(t.usb, uintptr(ep))
 		procResetPipe.Call(t.usb, uintptr(ep))
 	}

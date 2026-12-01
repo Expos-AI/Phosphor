@@ -83,3 +83,92 @@ func EncodeRGB565(img *image.RGBA, bigEndian bool) []byte {
 	}
 	return out
 }
+
+// EncodeRGBX packs pixels as R,G,B,0 (NZXT Kraken image buckets).
+func EncodeRGBX(img *image.RGBA) []byte {
+	b := img.Bounds()
+	out := make([]byte, b.Dx()*b.Dy()*4)
+	i := 0
+	for y := 0; y < b.Dy(); y++ {
+		row := img.Pix[y*img.Stride:]
+		for x := 0; x < b.Dx(); x++ {
+			out[i], out[i+1], out[i+2] = row[x*4], row[x*4+1], row[x*4+2]
+			i += 4
+		}
+	}
+	return out
+}
+
+// Q565 is a QOI-style compressed RGB565 format used by NZXT Kraken Elite
+// screens. Spec: github.com/seritools/q565 (MIT/Apache-2.0). This encoder
+// uses the index, diff, luma, run and raw ops (diff-indexed is optional).
+const (
+	q565Index  = 0x00
+	q565Diff   = 0x40
+	q565Luma   = 0x80
+	q565Run    = 0xC0
+	q565RGB565 = 0xFE
+	q565End    = 0xFF
+)
+
+func q565Hash(p uint16) int { return int(byte(p)+byte(p>>8)) & 63 }
+
+func q565Delta(a, b uint8, bits uint) int {
+	d := int8(a-b) << (8 - bits) >> (8 - bits)
+	return int(d)
+}
+
+// EncodeQ565 compresses an image to Q565.
+func EncodeQ565(img *image.RGBA) []byte {
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	out := make([]byte, 0, 8+w*h)
+	out = append(out, 'q', '5', '6', '5', byte(w), byte(w>>8), byte(h), byte(h>>8))
+	var arr [64]uint16
+	var prev uint16
+	var pr, pg, pb uint8
+	run := 0
+	flush := func() {
+		for run > 0 {
+			n := min(run, 62)
+			out = append(out, q565Run|byte(n-1))
+			run -= n
+		}
+	}
+	for y := 0; y < h; y++ {
+		row := img.Pix[y*img.Stride:]
+		for x := 0; x < w; x++ {
+			r8, g8, b8 := uint32(row[x*4]), uint32(row[x*4+1]), uint32(row[x*4+2])
+			r := uint8((r8*249 + 1014) >> 11)
+			g := uint8((g8*253 + 505) >> 10)
+			bl := uint8((b8*249 + 1014) >> 11)
+			px := uint16(r)<<11 | uint16(g)<<5 | uint16(bl)
+			if px == prev {
+				run++
+				continue
+			}
+			flush()
+			prev = px
+			dr, dg, db := q565Delta(r, pr, 5), q565Delta(g, pg, 6), q565Delta(bl, pb, 5)
+			pr, pg, pb = r, g, bl
+			hsh := q565Hash(px)
+			if arr[hsh] == px {
+				out = append(out, q565Index|byte(hsh))
+				continue
+			}
+			if dr >= -2 && dr <= 1 && dg >= -2 && dg <= 1 && db >= -2 && db <= 1 {
+				out = append(out, q565Diff|byte(dr+2)<<4|byte(dg+2)<<2|byte(db+2))
+				continue // diff pixels are not added to the colour array
+			}
+			rg, bg := dr-dg, db-dg
+			if rg >= -8 && rg <= 7 && bg >= -8 && bg <= 7 && dg >= -16 && dg <= 15 {
+				out = append(out, q565Luma|byte(dg+16), byte(rg+8)<<4|byte(bg+8))
+			} else {
+				out = append(out, q565RGB565, byte(px), byte(px>>8))
+			}
+			arr[hsh] = px
+		}
+	}
+	flush()
+	return append(out, q565End)
+}

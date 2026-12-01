@@ -2,13 +2,13 @@
 
 # Phosphor
 
-Replacement for Thermalright's TRCC software. Drives the LCD on Thermalright AIO coolers and keeps it from getting stuck on the THERMALRIGHT logo.
+Open-source software for AIO cooler screens. Started as a replacement for Thermalright's TRCC (which kept leaving my screen stuck on the logo) and now also drives NZXT Kraken and Corsair LCD screens.
 
 <img src="docs/media/showreel.gif" width="360" alt="Phosphor running on a 480x480 cooler screen">
 
 [Download](https://github.com/Expos-AI/phosphor/releases/latest) · [Showreel (mp4)](docs/media/showreel.mp4)
 
-Not affiliated with Thermalright. Still beta, and I've only tested it on my own cooler (Frozen Warframe 360 Ultra ARGB).
+Not affiliated with Thermalright, NZXT or Corsair. Still beta. I've only tested it on my own cooler (Frozen Warframe 360 Ultra ARGB); everything else is built from protocols other open-source projects worked out, so reports from owners help a lot.
 
 ## Why I made this
 
@@ -64,15 +64,28 @@ Coming from FrostPanel (the old name)? Just run Phosphor.exe and your settings c
 
 ## Supported coolers
 
-Anything with the bulk USB panel, ID `87AD:70DB` (shows up as USBDISPLAY in Device Manager).
+| Brand | Screens | USB IDs | Status |
+|---|---|---|---|
+| Thermalright | Frozen Warframe 360 Ultra ARGB | 87AD:70DB | tested |
+| Thermalright | GrandVision 360, Mjolnir Vision 360, Wonder Vision Pro 360, Frozen Warframe Pro, other bulk USB panels | 87AD:70DB | should work |
+| Thermalright | Trofeo Vision, Assassin Spirit 120 Vision, AS120/BA120 Vision, Frozen Warframe / SE / Pro (HID versions), Elite Vision, LC5 | 0416:5302 | untested |
+| Thermalright | TARAN ARMS, Elite Vision 360 | 0418:5303, 0418:5304, 0416:5406 | untested |
+| Thermalright | Trofeo Vision 9.16 | 0416:5408, 0416:5409 | untested |
+| Thermalright | Frozen Horizon Pro, Frozen Magic Pro, Frozen Vision V2, Core Vision, Elite Vision, AK120/AX120/PA120 Digital, Wonder Vision, Frozen Warframe / 360 / SE (drive versions) | 87CD:70DB, 0402:3922 | untested |
+| NZXT | Kraken Z53, Z63, Z73 | 1E71:3008 | untested |
+| NZXT | Kraken 2023, Kraken Elite 2023 | 1E71:300E, 1E71:300C | untested |
+| NZXT | Kraken Plus 2024, Kraken Elite RGB 2024 | 1E71:3014, 1E71:3012 | untested |
+| Corsair | iCUE H100i/H150i/H170i Elite LCD (and LCD upgrade kit), iCUE LINK LCD (Titan), XC7 RGB Elite LCD | 1B1C:0C39, 0C33, 0C4E, 0C42 | untested |
 
-| Cooler | Status |
-|---|---|
-| Frozen Warframe 360 Ultra ARGB (480x480) | works, tested |
-| GrandVision 360, Mjolnir Vision 360, Wonder Vision Pro 360, other 87AD:70DB | should work, not tested. [Let me know](../../issues/new?template=device_report.yml) |
-| 0416:5302, 0402:3922 and other IDs (HID/SCSI panels) | not supported yet |
+"Untested" means the driver follows the protocol other projects documented but nobody has run Phosphor on that cooler yet. If you have one, [let me know how it goes](../../issues/new?template=device_report.yml), even if it just works.
 
-To check yours: Device Manager > USBDISPLAY > Properties > Details > Hardware Ids.
+To find your USB ID: Device Manager > find the screen (USBDISPLAY for most Thermalright, or under Human Interface Devices / Disk drives) > Properties > Details > Hardware Ids.
+
+Notes:
+- Close the brand's own app first (TRCC, NZXT CAM or iCUE). Phosphor offers to close it if it sees it running.
+- Thermalright HID screens work with the normal Windows driver. If you swapped it to WinUSB with Zadig for another tool, that works too.
+- The automatic USB repair (restarting/reinstalling the device) only runs on Thermalright screens. Other brands just reconnect.
+- Lian Li, ASUS, MSI, DeepCool and other brands aren't supported yet because their protocols haven't been documented anywhere I could find.
 
 ## Troubleshooting
 
@@ -103,7 +116,11 @@ Layout: `internal/panel` USB protocol and reconnect logic, `internal/render` ren
 
 ## Credits
 
-- Panel protocol figured out from [thermalright-trcc-linux](https://github.com/Lexonight1/thermalright-trcc-linux) by Lexonight1 (no code copied).
+- Protocols learned from other open-source projects (no code copied):
+  - Thermalright: [thermalright-trcc-linux](https://github.com/Lexonight1/thermalright-trcc-linux) by Lexonight1
+  - NZXT Kraken: [liquidctl](https://github.com/liquidctl/liquidctl) and [AIOLCDUnchained](https://github.com/brokenmass/AIOLCDUnchained)
+  - Corsair: [HydroScreen](https://github.com/UDPSendToFailed/HydroScreen)
+  - Q565 image format: [seritools/q565](https://github.com/seritools/q565)
 - [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) (MPL-2.0) for sensors, downloaded at runtime.
 - Fonts: Orbitron, Rajdhani, Share Tech Mono, Audiowide, Monoton, VT323 (OFL), Go fonts (BSD).
 - golang.org/x/image, x/sys, x/text (BSD), go-webview2 and go-winloader (MIT).

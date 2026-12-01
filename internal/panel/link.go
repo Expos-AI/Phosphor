@@ -15,11 +15,41 @@ type DeviceRef struct {
 	Path       string // OS device path used to open it ("" if the driver isn't loaded)
 	InstanceID string // PnP instance id (USB\VID_87AD&PID_70DB\...)
 	Problem    uint32 // Device Manager problem code (0 = working)
+	Model      *Model // catalog entry (nil = Thermalright bulk, for tests)
+	HIDPath    string // HID interface path, for HID-controlled panels
+	BulkPath   string // WinUSB bulk interface path (NZXT image pipe)
+}
+
+func (r DeviceRef) driver() Driver {
+	if r.Model == nil || r.Model.Driver == nil {
+		return trBulk{}
+	}
+	return r.Model.Driver
+}
+
+// repairable reports whether the watchdog may restart or reinstall the USB
+// device. That repair exists for Thermalright's controller hangs; other
+// brands just get reconnects, so a vendor app holding the device can't
+// trigger a restart loop.
+func (r DeviceRef) repairable() bool {
+	return r.Model == nil || r.Model.Vendor == "Thermalright"
+}
+
+func (r DeviceRef) name() string {
+	if r.Model == nil {
+		return "panel"
+	}
+	return r.Model.String()
 }
 
 // Broken reports whether Windows has the panel but can't use it (the yellow
 // warning in Device Manager): the driver failed or never started.
-func (r DeviceRef) Broken() bool { return r.Problem != 0 || r.Path == "" }
+func (r DeviceRef) Broken() bool {
+	if r.Problem != 0 {
+		return true
+	}
+	return r.Path == "" && r.HIDPath == ""
+}
 
 // Transport is an open connection to a panel.
 type Transport interface {
@@ -274,7 +304,7 @@ func (l *Link) Run(ctx context.Context) {
 			l.noteError(errors.New(msg))
 			l.setState(StateRecovering, ref.InstanceID)
 			l.mu.Lock()
-			allowReset := l.opts.AllowDeviceReset
+			allowReset := l.opts.AllowDeviceReset && ref.repairable()
 			l.mu.Unlock()
 			// give a freshly plugged/booting device a few seconds to settle
 			if allowReset && time.Since(brokenSince) > 4*time.Second {
@@ -323,7 +353,7 @@ func (l *Link) Run(ctx context.Context) {
 		logx.Warn("panel: session ended: %v", err)
 		l.mu.Lock()
 		l.status.Recoveries++
-		allowReset := l.opts.AllowDeviceReset
+		allowReset := l.opts.AllowDeviceReset && ref.repairable()
 		l.mu.Unlock()
 		l.setState(StateRecovering, ref.InstanceID)
 
@@ -387,10 +417,14 @@ func (l *Link) session(ctx context.Context, ref DeviceRef) error {
 		return &failErr{2, fmt.Errorf("open: %w", err)}
 	}
 	defer t.Close()
+	drv := ref.driver()
+	if se, ok := drv.(sessionEnder); ok {
+		defer se.End(t)
+	}
 
 	var prof Profile
 	for attempt := 1; ; attempt++ {
-		prof, err = handshake(t)
+		prof, err = drv.Handshake(t, ref.Model)
 		if err == nil {
 			break
 		}
@@ -401,7 +435,10 @@ func (l *Link) session(ctx context.Context, ref DeviceRef) error {
 		_ = t.ResetPipes()
 		time.Sleep(300 * time.Millisecond)
 	}
-	logx.Info("panel: connected %s", prof)
+	if prof.Vendor == "" && ref.Model != nil {
+		prof.Vendor = ref.Model.Vendor
+	}
+	logx.Info("panel: connected %s via %s", prof, ref.name())
 
 	l.mu.Lock()
 	l.gen++
@@ -421,7 +458,11 @@ func (l *Link) session(ctx context.Context, ref DeviceRef) error {
 	}
 	l.setState(StateStreaming, ref.InstanceID)
 
-	keep := time.NewTicker(l.opts.Keepalive)
+	ka := l.opts.Keepalive
+	if d := drv.Keepalive(); d > 0 {
+		ka = d
+	}
+	keep := time.NewTicker(ka)
 	defer keep.Stop()
 	present := time.NewTicker(3 * time.Second)
 	defer present.Stop()
@@ -440,13 +481,8 @@ func (l *Link) session(ctx context.Context, ref DeviceRef) error {
 			}
 			if hi := l.healthInterval(); hi > 0 && time.Since(lastHealth) >= hi {
 				lastHealth = time.Now()
-				p2, err := handshake(t)
-				if err != nil {
+				if err := drv.Check(t, prof); err != nil {
 					return &failErr{1, fmt.Errorf("health check: panel stopped answering: %w", err)}
-				}
-				if p2.PM != prof.PM || p2.SUB != prof.SUB {
-					logx.Warn("panel: identity changed (%s -> %s), reconnecting", prof, p2)
-					return nil
 				}
 				logx.Debug("panel: health check ok")
 			}
@@ -461,7 +497,7 @@ func (l *Link) session(ctx context.Context, ref DeviceRef) error {
 		if !ok || payload == nil {
 			continue
 		}
-		if err := l.writeFrame(t, prof, payload); err != nil {
+		if err := l.writeFrame(t, drv, prof, payload); err != nil {
 			writeFails++
 			logx.Warn("panel: write failed (%d in a row): %v", writeFails, err)
 			if writeFails == 1 {
@@ -475,42 +511,15 @@ func (l *Link) session(ctx context.Context, ref DeviceRef) error {
 	}
 }
 
-func handshake(t Transport) (Profile, error) {
-	if _, err := t.Write(EPOut, HandshakeRequest(), time.Second); err != nil {
-		return Profile{}, err
-	}
-	resp, err := t.Read(EPIn, HandshakeReadSize, time.Second)
-	if err != nil {
-		return Profile{}, err
-	}
-	return ParseHandshake(resp)
-}
-
-func (l *Link) writeFrame(t Transport, p Profile, payload []byte) error {
-	frame := append(FrameHeader(p, len(payload)), payload...)
-	for off := 0; off < len(frame); off += WriteChunkSize {
-		end := off + WriteChunkSize
-		if end > len(frame) {
-			end = len(frame)
-		}
-		n, err := t.Write(EPOut, frame[off:end], l.opts.WriteTimeout)
-		if err != nil {
-			return err
-		}
-		if n < end-off {
-			return fmt.Errorf("short write at %d: %d of %d bytes", off, n, end-off)
-		}
-	}
-	if len(frame)%512 == 0 {
-		if _, err := t.Write(EPOut, nil, l.opts.WriteTimeout); err != nil {
-			return err
-		}
+func (l *Link) writeFrame(t Transport, drv Driver, p Profile, payload []byte) error {
+	if err := drv.WriteFrame(t, p, payload, l.opts.WriteTimeout); err != nil {
+		return err
 	}
 	now := time.Now()
 	l.mu.Lock()
 	l.status.FramesSent++
 	l.fpsWin = append(l.fpsWin, now)
-	l.bytesWin = append(l.bytesWin, len(frame))
+	l.bytesWin = append(l.bytesWin, len(payload))
 	if len(l.fpsWin) > 256 {
 		l.fpsWin = l.fpsWin[128:]
 		l.bytesWin = l.bytesWin[128:]

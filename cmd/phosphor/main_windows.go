@@ -98,7 +98,7 @@ func main() {
 	go migrateSettings(a, plat)
 
 	if names := plat.ConflictingProcesses(); len(names) > 0 {
-		logx.Warn("TRCC is running (%s); close it from the Phosphor window", strings.Join(names, ", "))
+		logx.Warn("%s is running and may hold the screen; close it from the Phosphor window", strings.Join(names, ", "))
 	}
 
 	srv, err := app.NewServer(a, 0)

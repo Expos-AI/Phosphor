@@ -5,21 +5,21 @@ body:
   - type: input
     id: cooler
     attributes:
-      label: Cooler model
+      label: Cooler model (brand and name)
     validations:
       required: true
   - type: input
     id: hwid
     attributes:
       label: Hardware ID
-      description: Device Manager → USBDISPLAY → Properties → Details → Hardware Ids (e.g. USB\VID_87AD&PID_70DB)
+      description: Device Manager → the screen (USBDISPLAY, or under Human Interface Devices / Disk drives) → Properties → Details → Hardware Ids (e.g. USB\VID_87AD&PID_70DB)
     validations:
       required: true
   - type: input
     id: profile
     attributes:
       label: Panel line from the Display page
-      description: The line under the preview, e.g. "PM=6 SUB=1 480x480 JPEG mount=180°"
+      description: The line under the preview, e.g. "PM=6 SUB=1 480x480 JPEG mount=180°" or "NZXT Kraken Elite (2023) 640x640 Q565"
   - type: dropdown
     id: works
     attributes:

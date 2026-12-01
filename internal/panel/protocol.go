@@ -51,14 +51,25 @@ type Profile struct {
 	MountBase    int  // fixed physical-mount correction (FW360 Ultra: 180)
 	Known        bool // PM was found in the catalog
 	Model        string
+	Format       Format // pixel encoding for frames
+	Round        bool   // circular screen
+	Vendor       string
 }
 
 func (p Profile) String() string {
-	enc := "JPEG"
-	if !p.JPEG {
-		enc = "RGB565"
+	enc := p.Format.String()
+	if p.Format == FormatRGB565 && p.BigEndian {
+		enc += "BE"
+	}
+	if p.Vendor != "" && p.Vendor != "Thermalright" {
+		return fmt.Sprintf("%s %s %dx%d %s", p.Vendor, p.Model, p.Width, p.Height, enc)
 	}
 	return fmt.Sprintf("PM=%d SUB=%d %dx%d %s mount=%d° (%s)", p.PM, p.SUB, p.Width, p.Height, enc, p.MountBase, p.Model)
+}
+
+// Same reports whether two handshakes identified the same panel.
+func (p Profile) Same(q Profile) bool {
+	return p.PM == q.PM && p.SUB == q.SUB && p.Width == q.Width && p.Height == q.Height && p.Format == q.Format
 }
 
 // WireAngle is the clockwise rotation applied to a canvas drawn at the user's
@@ -130,7 +141,7 @@ func ParseHandshake(resp []byte) (Profile, error) {
 
 // ProfileFor resolves the drawing profile for a PM/SUB pair.
 func ProfileFor(pm, sub byte) Profile {
-	p := Profile{PM: pm, SUB: sub, JPEG: true, EncodeInvert: true}
+	p := Profile{PM: pm, SUB: sub, JPEG: true, EncodeInvert: true, Vendor: "Thermalright"}
 	r, known := pmResolution[pm]
 	if pm == 1 && sub == 48 {
 		r, known = res{1600, 720}, true
@@ -162,6 +173,11 @@ func ProfileFor(pm, sub byte) Profile {
 		} else {
 			p.EncodeBase = 90
 		}
+	}
+	if p.JPEG {
+		p.Format = FormatJPEG
+	} else {
+		p.Format = FormatRGB565
 	}
 	if n, ok := pmNames[pm]; ok {
 		p.Model = n
