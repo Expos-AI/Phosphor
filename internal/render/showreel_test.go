@@ -55,10 +55,10 @@ func TestShowreel(t *testing.T) {
 	}
 	// splash
 	for p := 0.0; p < 1; p += float64(step) / float64(SplashDuration) {
-		save(r.Splash(480, 480, p, "1.3.1"))
+		save(r.Splash(480, 480, p, "1.4.0"))
 		now = now.Add(step)
 	}
-	prev := r.Splash(480, 480, 1, "1.3.1")
+	prev := r.Splash(480, 480, 1, "1.4.0")
 	for i, name := range order {
 		th := byName[name]
 		style := []string{"fade", "glitch", "wipe", "slide", "glitch", "glitch"}[i]

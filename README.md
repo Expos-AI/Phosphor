@@ -1,56 +1,57 @@
-<p align="center"><img src="build/icon.png" width="96" alt=""></p>
+<p align="center">
+  <img src="docs/media/banner.jpg" alt="Phosphor: your cooler screen, always on">
+</p>
 
-# Phosphor
+<p align="center">
+  <a href="https://github.com/Expos-AI/phosphor/releases/latest"><img src="https://img.shields.io/github/v/release/Expos-AI/phosphor?include_prereleases&label=download&style=for-the-badge&color=ff7a00" alt="Download"></a>
+  <img src="https://img.shields.io/badge/windows-10%20%7C%2011-39ff9c?style=for-the-badge" alt="Windows 10 and 11">
+  <img src="https://img.shields.io/badge/license-MIT-ff2a6d?style=for-the-badge" alt="MIT license">
+</p>
 
-Open-source software for AIO cooler screens. Started as a replacement for Thermalright's TRCC (which kept leaving my screen stuck on the logo) and now also drives NZXT Kraken and Corsair LCD screens.
+**Is your AIO's screen stuck on the THERMALRIGHT logo again?** TRCC loses the screen, and the only fix is Device Manager: uninstall USBDISPLAY, scan for hardware changes, restart TRCC, repeat next week. Phosphor does that for you, automatically, the moment it happens. You just see your temps.
 
-<img src="docs/media/showreel.gif" width="320" alt="Phosphor running on a 480x480 cooler screen">
+It's free, it's one small .exe, and it makes the screen look a lot better while it's at it.
 
-[Download](https://github.com/Expos-AI/phosphor/releases/latest) · [Showreel (mp4)](docs/media/showreel.mp4)
+<sub>Not affiliated with Thermalright, NZXT or Corsair. Beta: tested on my own FW360 Ultra; other coolers are supported but untested so far.</sub>
 
-Not affiliated with Thermalright, NZXT or Corsair. Still beta. I've only tested it on my own cooler (Frozen Warframe 360 Ultra ARGB); everything else is built from protocols other open-source projects worked out, so reports from owners help a lot.
+<p align="center">
+  <img src="docs/media/showreel.gif" width="320" alt="Phosphor running on a 480x480 cooler screen">
+  <br><sub>Real output at 480x480, the FW360 Ultra's resolution. <a href="docs/media/showreel.mp4">Watch as video</a></sub>
+</p>
+
+## How it fixes the stuck screen
+
+<img src="docs/media/fix.jpg" alt="Before: Device Manager, uninstall, rescan, restart TRCC, every time. With Phosphor: it resets, reconnects, restarts or reinstalls the USB device on its own and the screen comes back.">
+
+The screen falls back to the logo 2 to 3 seconds after it stops getting frames. Phosphor keeps feeding it, watches every frame, and works its way up the list above until the screen is back. Each step is logged on the Activity page, so you can see exactly what happened.
+
+Thermalright AIO with a screen and TRCC giving you trouble? This is what it's for.
 
 ## Why I made this
 
-My FW360 Ultra screen kept dropping back to the logo and TRCC would lose it, sometimes for days. The only fix was going into Device Manager, uninstalling USBDISPLAY and scanning for hardware changes. Every time. So I wrote my own app that does that for you and doesn't fall over.
+My FW360 Ultra screen kept dropping back to the logo and TRCC would lose it, sometimes for days. I got sick of the Device Manager routine, so I wrote an app that does it for me and doesn't fall over. Then I made it look good.
 
-## What it does
+## What else you get
 
-**Keeps the screen connected.** The panel goes back to the logo 2-3 seconds after it stops getting frames, so Phosphor keeps feeding it and watches for problems:
-
-- panel not there yet: checks every 2s and connects when it shows up
-- frame fails: resets the USB pipe and retries
-- keeps failing: reopens the device
-- controller stuck: restarts the USB device, and if Windows won't, uninstalls it and rescans (the Device Manager fix, automatically)
-- driver error after a cold boot: finds it and repairs it
-- panel stops responding: caught by a health check every 5 min
-- PC wakes from sleep: reconnects
-- TRCC still open: offers to close it
-
-Everything gets logged on the Activity log page.
-
-**Sensors.** CPU temp/usage/clock/power, GPU temp/hotspot/usage/clocks/VRAM/power/fan, RAM usage and speed, disk temps and activity, network up/down, CPU fan, AIO pump, case fans, motherboard and coolant temps. Uses LibreHardwareMonitor, which the app downloads for you with one click.
-
-**Themes.** 18 built in:
-
-- Reactor Core and Hyperdrive (the starfield speeds up with GPU load)
-- Matrix and Cyber Red digital rain (speeds up with CPU load)
-- Cyber Red, Spectrum (RGB gradients to match your fans) and Vaporwave sets
-- 5 plain ones
+**Themes that actually look good.** 18 built in, all animated: a reactor core that pulses red when the CPU runs hot, a warp starfield that speeds up with GPU load, Matrix-style digital rain that speeds up with CPU load, plus Cyber Red, RGB Spectrum (to match your fans) and Vaporwave sets.
 
 <img src="docs/media/showcase.png" alt="Reactor Core, Hyperdrive and digital rain themes">
 
 <img src="docs/media/themes.png" alt="Cyber Red, Spectrum and Vaporwave themes">
 
-Also: a Vivid setting that makes the panel look brighter, a boot animation, transitions between themes (glitch, fade, slide, wipe), gauges that slide instead of jumping, warning values that pulse, a theme carousel and night dimming.
+Smooth gauges, warning values that pulse, glitch/fade/slide/wipe transitions, a boot animation, a theme carousel, night dimming, and a Vivid setting that makes the panel look brighter.
 
-**Theme editor.** Drag stuff around on a live preview. Sensor readouts, ring and bar gauges, graphs, clocks, text, images, digital rain, starfield, synthwave sun, grid floor, and so on. Backgrounds can be a color, gradient, image, GIF, video or a piece of your desktop. Comes with 8 fonts and can use any font you have installed. Themes export/import as .zip.
+**Every reading cooler screens show.** CPU temp, usage, clock and power. GPU temp, hotspot, usage, clocks, VRAM, power and fan. RAM, disk temps and activity, network up/down, CPU fan, AIO pump, case fans, motherboard and coolant temps. One click sets up the sensors.
+
+**Make your own.** A drag-and-drop editor with a live preview: gauges, graphs, clocks, text, images, GIF or video backgrounds, even a mirrored piece of your desktop. 8 fonts included, or use any you have installed. Share themes as .zip files.
 
 <img src="docs/media/app-editor.png" alt="Theme editor">
 
-## Install
+**Not just Thermalright.** Phosphor also drives NZXT Kraken (Z53/Z63/Z73, 2023, Elite, 2024) and Corsair iCUE LCD screens. See [Supported coolers](#supported-coolers).
 
-1. Close TRCC and turn off its startup entry. Only one program can talk to the panel.
+## Install (about 2 minutes)
+
+1. Close TRCC (or NZXT CAM / iCUE) and turn off its startup entry. Only one program can talk to the screen.
 2. Grab `Phosphor-windows-x64.zip` from [Releases](https://github.com/Expos-AI/phosphor/releases/latest) and unzip it.
 3. Run `Phosphor.exe`. It needs admin to repair the USB device and read CPU temps (same as TRCC). It isn't code signed, so SmartScreen will probably complain: More info > Run anyway. Releases are built by GitHub Actions from this repo and have SHA-256 checksums.
 4. Click **Set up automatically** in the yellow banner. That downloads LibreHardwareMonitor from NuGet and the PawnIO driver from GitHub. This is the only time the app goes online.
@@ -88,6 +89,9 @@ Notes:
 - Lian Li, ASUS, MSI, DeepCool and other brands aren't supported yet because their protocols haven't been documented anywhere I could find.
 
 ## Troubleshooting
+
+Phosphor is built for these: *Thermalright LCD stuck on logo*, *TRCC not detecting the device*, *USBDISPLAY keeps disconnecting*, *Device Manager error on USBDISPLAY after a cold boot*, *screen goes black after sleep*.
+
 
 - The Display page shows what state it's in (looking for panel, connecting, streaming, recovering), the last error and how many times it recovered.
 - **Unknown USB Device (Port Reset Failed) / Code 43**: the screen's controller is locked up and no software can fix that. Shut down, flip the PSU off for 30 seconds, boot back up. If it keeps happening, reseat the cooler's USB 2.0 header cable.
