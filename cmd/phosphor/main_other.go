@@ -33,6 +33,7 @@ func main() {
 	port := flag.Int("port", 8790, "UI port")
 	data := flag.String("data", filepath.Join(os.TempDir(), "phosphor-dev"), "data dir")
 	noPanel := flag.Bool("nopanel", false, "start with no simulated screen plugged in")
+	chaos := flag.Duration("chaos", 0, "after this long, make the simulated screen fail so the recovery can be watched")
 	flag.Parse()
 	_ = logx.Init(filepath.Join(*data, "logs"), true)
 
@@ -52,6 +53,14 @@ func main() {
 	go hub.Run(ctx)
 	go link.Run(ctx)
 	go a.Run(ctx)
+	if *chaos > 0 {
+		go func() {
+			time.Sleep(*chaos)
+			logx.Warn("dev: simulating a screen that stops taking frames")
+			fake.SetFailWrites(6)
+			fake.SetVetoRestart(true) // like a stuck controller: the restart is refused
+		}()
+	}
 	// What the simulated panel last received (already wire-rotated).
 	go http.ListenAndServe(fmt.Sprintf("127.0.0.1:%d", *port+1), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p, n := fake.Snapshot()

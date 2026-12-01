@@ -35,7 +35,7 @@ func (f *Fake) Find() ([]DeviceRef, error) {
 	if f.Problem != 0 {
 		return []DeviceRef{{InstanceID: `USB\VID_87AD&PID_70DB\FAKE0001`, Problem: f.Problem}}, nil
 	}
-	return []DeviceRef{{Path: "fake", InstanceID: `USB\VID_87AD&PID_70DB\FAKE0001`}}, nil
+	return []DeviceRef{{Path: "fake", InstanceID: `USB\VID_87AD&PID_70DB\FAKE0001`, Model: Lookup(0x87AD, 0x70DB)}}, nil
 }
 
 func (f *Fake) Open(DeviceRef) (Transport, error) {
@@ -49,6 +49,7 @@ func (f *Fake) Reinstall(DeviceRef) error {
 	f.mu.Lock()
 	f.Reinstalls++
 	f.Problem = 0
+	f.VetoRestart = false
 	f.FailWrites = 0
 	f.mu.Unlock()
 	return nil
@@ -67,6 +68,12 @@ func (f *Fake) RestartDevice(DeviceRef) error {
 }
 
 func (f *Fake) Rescan() error { return nil }
+
+// SetFailWrites makes the next n writes fail (for demos and tests).
+func (f *Fake) SetFailWrites(n int) { f.mu.Lock(); f.FailWrites = n; f.mu.Unlock() }
+
+// SetVetoRestart makes device restarts fail until a reinstall.
+func (f *Fake) SetVetoRestart(v bool) { f.mu.Lock(); f.VetoRestart = v; f.mu.Unlock() }
 
 // Snapshot returns the last payload received and the frame count.
 func (f *Fake) Snapshot() ([]byte, int) {
