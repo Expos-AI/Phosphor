@@ -6,6 +6,11 @@ on:
     tags: ['v*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to release (e.g. v1.3.1-beta). Leave empty for a test build.'
+        required: false
+        default: ''
 
 permissions:
   contents: write
@@ -46,12 +51,28 @@ jobs:
             dist/Phosphor-windows-x64.zip
             dist/SHA256SUMS.txt
 
+      - name: Work out release tag
+        id: rel
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then tag="$GITHUB_REF_NAME"
+          elif [[ -n "$INPUT_VERSION" ]]; then tag="$INPUT_VERSION"
+          else tag=""; fi
+          if [[ -n "$tag" && ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::'$tag' is not a version like v1.3.1 or v1.3.1-beta"; exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
       - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: steps.rel.outputs.tag != ''
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.rel.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: Phosphor ${{ steps.rel.outputs.tag }}
           files: |
             dist/Phosphor-windows-x64.zip
             dist/SHA256SUMS.txt
-          prerelease: ${{ contains(github.ref_name, '-') }}
+          prerelease: ${{ contains(steps.rel.outputs.tag, '-') }}
           body_path: docs/RELEASE_NOTES.md
