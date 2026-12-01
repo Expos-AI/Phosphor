@@ -29,6 +29,12 @@ type Config struct {
 	NightEnd        string `json:"nightEnd"`   // "07:00"
 	NightBrightness int    `json:"nightBrightness"`
 
+	// Brand and Screen come from the first-run picker ("" = not picked yet).
+	// They set the preview size and shape and the help text; a connected
+	// screen always uses what it reports.
+	Brand  string `json:"brand"`
+	Screen string `json:"screen"`
+
 	AllowDeviceReset bool   `json:"allowDeviceReset"`
 	HealthCheck      bool   `json:"healthCheck"`
 	LHMPath          string `json:"lhmPath"`

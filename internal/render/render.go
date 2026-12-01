@@ -21,6 +21,11 @@ type Context struct {
 	Fahrenheit bool
 	VideoFPS   int
 	FFmpeg     string
+	// Round tells the layout the screen is a circle (NZXT, Corsair), so
+	// widgets near the corners are pulled inside it.
+	Round bool
+	// Raw skips the shape adaptation (the editor works in design space).
+	Raw bool
 }
 
 // Renderer draws themes. It caches decoded media between frames.

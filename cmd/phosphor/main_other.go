@@ -32,10 +32,12 @@ func (devPlatform) OpenPath(string) error          { return nil }
 func main() {
 	port := flag.Int("port", 8790, "UI port")
 	data := flag.String("data", filepath.Join(os.TempDir(), "phosphor-dev"), "data dir")
+	noPanel := flag.Bool("nopanel", false, "start with no simulated screen plugged in")
 	flag.Parse()
 	_ = logx.Init(filepath.Join(*data, "logs"), true)
 
 	fake := panel.NewFake()
+	fake.Present = !*noPanel
 	link := panel.NewLink(fake, panel.Options{AllowDeviceReset: true})
 	hub := sensors.NewHub(time.Second, sensors.NewFake())
 	a, err := app.New(*data, link, hub, render.NewFonts("/usr/share/fonts/truetype"), &devPlatform{})

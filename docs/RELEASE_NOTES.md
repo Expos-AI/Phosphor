@@ -1,3 +1,17 @@
+## Phosphor 1.4.1 (beta)
+
+**Pick your cooler.** The first time you open Phosphor it asks for your brand (Thermalright, NZXT or Corsair) and your screen. You can change it any time under Settings > Your cooler. When a screen is plugged in, Phosphor still uses the size it reports.
+
+**Themes fit every screen now**
+- Round screens (NZXT Kraken, Corsair LCD): layouts shrink just enough to stay inside the circle, and the preview and theme gallery show them round
+- Wide and bar screens (Trofeo Vision and other long Thermalright panels): themes keep their proportions instead of stretching, and three new layouts are made for them: Wide - Dashboard, Wide - Cyber Bar and Wide - Outrun. Picking a bar screen switches to Wide - Dashboard
+- 4:3 screens (320x240 etc.): no more stretching
+
+**Other changes**
+- New "Report my cooler" button: opens a pre-filled GitHub report with your screen's USB id, size and Phosphor version (no serial numbers)
+- Help text matches your brand, and the "Repair USB device" button only shows for Thermalright screens
+- The theme editor shows a circle guide on round screens and keeps wide themes in proportion
+
 ## Phosphor 1.4.0 (beta)
 
 Phosphor now drives screens from more than one brand.

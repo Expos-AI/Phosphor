@@ -46,15 +46,23 @@ function showTab(name) {
 }
 
 // ---------- status polling ----------
-const STATE_TEXT = { streaming: 'Streaming', searching: 'Looking for the panel…', connecting: 'Connecting…', recovering: 'Recovering…', paused: 'Paused' };
+const NOT_FOUND = {
+  Thermalright: "No screen found. Check the cooler's USB cable is on an internal USB 2.0 header. If Device Manager shows \"Unknown USB Device (Port Reset Failed)\", the screen's controller is hung. Shut down, switch the PSU off for 30 seconds, then boot.",
+  NZXT: "No Kraken found. Check the pump's internal USB cable, then close NZXT CAM (it can hold the screen) and replug or restart. Kraken X models without a screen aren't supported.",
+  Corsair: "No Corsair LCD found. Check the cap's USB cable (or the iCUE LINK hub connection), close iCUE, then restart. Coolers without the LCD cap aren't supported.",
+};
+function brand() { return (S.screen && S.screen.connected ? S.screen.vendor : S.config.brand) || 'Thermalright'; }
+const STATE_TEXT = { streaming: 'Streaming', searching: 'Looking for the screen…', connecting: 'Connecting…', recovering: 'Recovering…', paused: 'Paused' };
 async function pollState() {
   try {
     S = await api('state');
     renderStatus();
     renderBanners();
     renderDisplayControls();
+    renderShape();
     renderGallery();
     renderSetup();
+    maybeOnboard();
   } catch (e) {
     $('#sideStatus .txt').textContent = 'UI disconnected';
     $('#sideStatus .dot').className = 'dot bad';
@@ -97,14 +105,27 @@ function renderStatus() {
   $('#statline').innerHTML = line;
   $('#btnPause').textContent = p.state === 'paused' ? 'Resume' : 'Pause';
   $('#btnRestartUsb').disabled = !S.admin;
+  $('#btnRestartUsb').hidden = brand() !== 'Thermalright';
 }
+
+// Round screens get a round preview; wide ones a wide frame.
+function renderShape() {
+  const sc = S.screen || { width: 480, height: 480 };
+  const ar = sc.width / sc.height;
+  $('.device').classList.toggle('round', !!sc.round);
+  $('.device').classList.toggle('wide', ar > 1.2 || ar < 0.8);
+  $('.device').style.aspectRatio = sc.round ? '1' : String(ar);
+  $('#gallery').classList.toggle('round', !!sc.round);
+  $('#gallery').style.setProperty('--thumb-ar', String(ar));
+}
+$('#btnReport').onclick = () => api('report', { method: 'POST' }).then(() => toast('Opened a report on GitHub in your browser')).catch(fail);
 
 function renderBanners() {
   const b = [];
   if (S.conflicts && S.conflicts.length)
-    b.push(['bad', `${S.conflicts.join(', ')} is running and has the panel. Close it so Phosphor can use it.`, 'Close it', 'closeConflicts']);
+    b.push(['bad', `${S.conflicts.join(', ')} is running and has the screen. Close it so Phosphor can use it.`, 'Close it', 'closeConflicts']);
   if (S.panel.state === 'searching' && (Date.now() - new Date(S.panel.since)) > 30000)
-    b.push(['warn', "No panel found. Check the cooler's USB cable is on an internal USB 2.0 header. If Device Manager shows \"Unknown USB Device (Port Reset Failed)\", the screen's controller is hung. Shut down, switch the PSU off for 30 seconds, then boot."]);
+    b.push(['warn', NOT_FOUND[brand()] || NOT_FOUND.Thermalright]);
   const lhm = S.providers['LibreHardwareMonitor'];
   if (lhm && lhm !== 'ok' && !lhm.startsWith('starting'))
     b.push(['warn', S.setup && S.setup.running ? 'Setting up sensors: ' + S.setup.step
@@ -163,7 +184,9 @@ $('#btnRestartUsb').onclick = () => api('panel/restart', { method: 'POST' }).the
 let galleryKey = '', thumbStamp = Date.now();
 setInterval(() => { thumbStamp = Date.now(); galleryKey = ''; }, 15000);
 function renderGallery() {
-  const key = JSON.stringify([S.themes, S.config.activeTheme, S.shown, thumbStamp]);
+  const sc = S.screen || { width: 480, height: 480 };
+  const ar = (sc.height / sc.width).toFixed(3);
+  const key = JSON.stringify([S.themes, S.config.activeTheme, S.shown, thumbStamp, ar, sc.round]);
   if (key === galleryKey) return;
   galleryKey = key;
   // group by the family prefix ("Cyber Red - Core" -> "Cyber Red")
@@ -173,15 +196,16 @@ function renderGallery() {
     if (!groups.has(fam)) groups.set(fam, []);
     groups.get(fam).push(n);
   }
-  const order = [...groups.keys()].sort((a, b) => rankFam(a) - rankFam(b) || a.localeCompare(b));
+  const wideScreen = sc.width / sc.height > 1.6;
+  const order = [...groups.keys()].sort((a, b) => rankFam(a, wideScreen) - rankFam(b, wideScreen) || a.localeCompare(b));
   $('#gallery').innerHTML = order.map(fam => `<div class="gal-group">${esc(fam)}</div>` + groups.get(fam).map(n => `
     <div class="thumb ${n === S.config.activeTheme ? 'active' : ''}" data-name="${esc(n)}" title="Click to show · double-click to edit">
       ${n === S.shown && S.config.carousel ? '<span class="badge">ON SCREEN</span>' : ''}<span class="live">LIVE</span>
-      <img loading="lazy" src="/api/themes/${enc(n)}/thumb.jpg?t=${TOKEN}&s=240&v=${thumbStamp}">
+      <img loading="lazy" src="/api/themes/${enc(n)}/thumb.jpg?t=${TOKEN}&s=240&ar=${ar}&v=${thumbStamp}">
       <div>${esc(n.includes(' - ') ? n.split(' - ').slice(1).join(' - ') : n)}</div></div>`).join('')).join('');
 }
 const SHOWCASE = ['Hyperdrive', 'Reactor Core'];
-function rankFam(f) { return ({ Showcase: 0, Matrix: 1, 'Cyber Red': 2, Spectrum: 3, Vaporwave: 4, Classic: 9 })[f] ?? 5; }
+function rankFam(f, wide) { if (f === 'Wide') return wide ? -1 : 10; return ({ Showcase: 0, Matrix: 1, 'Cyber Red': 2, Spectrum: 3, Vaporwave: 4, Classic: 9 })[f] ?? 5; }
 // Hovering a theme plays it live in its card.
 let hoverTimer = null;
 $('#gallery').addEventListener('mouseover', e => {
@@ -193,7 +217,8 @@ $('#gallery').addEventListener('mouseover', e => {
     if (!t.dataset.live) return clearInterval(hoverTimer);
     const next = new Image();
     next.onload = () => { if (t.dataset.live) img.src = next.src; };
-    next.src = `/api/themes/${enc(name)}/thumb.jpg?t=${TOKEN}&s=240&_=${Date.now()}`;
+    const sc = S.screen || { width: 480, height: 480 };
+    next.src = `/api/themes/${enc(name)}/thumb.jpg?t=${TOKEN}&s=240&ar=${(sc.height / sc.width).toFixed(3)}&_=${Date.now()}`;
   };
   tick(); hoverTimer = setInterval(tick, 120);
 });
@@ -266,12 +291,19 @@ function fillSettings() {
     if (el.type === 'checkbox') el.checked = !!c[k]; else el.value = c[k] ?? '';
   }
   $('#s_autostart').checked = S.autostart;
+  $('#s_brand').innerHTML = S.brands.map(b => `<option ${b === (c.brand || 'Thermalright') ? 'selected' : ''}>${b}</option>`).join('');
+  fillScreens(c.brand || 'Thermalright', c.screen);
   $('#qVal').textContent = c.quality; $('#nbVal').textContent = c.nightBrightness + '%';
   $('#s_carouselThemes').innerHTML = S.themes.map(n => `<label class="check"><input type="checkbox" value="${esc(n)}" ${c.carouselThemes?.includes(n) ? 'checked' : ''}> ${esc(n)}</label>`).join('');
   $('#lhmFound').textContent = S.lhm ? 'Using: ' + S.lhm : 'LibreHardwareMonitorLib.dll not found yet.';
   $('#ffFound').textContent = S.ffmpeg ? 'Using: ' + S.ffmpeg : 'ffmpeg.exe not found, so video backgrounds are off.';
   $('#adminNote').textContent = S.admin ? 'Running as administrator.' : 'Needs Phosphor to run as administrator (it does when started normally).';
 }
+function fillScreens(b, cur) {
+  $('#s_screen').innerHTML = `<option value="">Detect it when connected</option>` + S.screens.filter(x => x.brand === b)
+    .map(x => `<option value="${x.id}" ${x.id === cur ? 'selected' : ''}>${esc(x.label)}${x.examples ? ' · ' + esc(x.examples) : ''}</option>`).join('');
+}
+$('#s_brand').onchange = e => fillScreens(e.target.value, '');
 $('#s_quality').oninput = e => $('#qVal').textContent = e.target.value;
 $('#s_nightBrightness').oninput = e => $('#nbVal').textContent = e.target.value + '%';
 $('#saveSettings').onclick = async () => {
@@ -282,6 +314,7 @@ $('#saveSettings').onclick = async () => {
         c[k] = el.type === 'checkbox' ? el.checked : (el.type === 'number' || el.type === 'range' || el.tagName === 'SELECT') ? +el.value : el.value.trim();
       }
       c.carouselThemes = $$('#s_carouselThemes input:checked').map(i => i.value);
+      c.brand = $('#s_brand').value; c.screen = $('#s_screen').value; pickThemeFor(c);
     });
     if ($('#s_autostart').checked !== S.autostart) await api('autostart?on=' + ($('#s_autostart').checked ? 1 : 0), { method: 'POST' });
     await pollState(); fillSettings();
@@ -308,6 +341,8 @@ async function loadTheme(name) {
   try {
     edName = name; T = await api('themes/' + enc(name)); T.widgets = T.widgets || [];
     media = await api(`themes/${enc(name)}/media`).catch(() => []) || [];
+    $('#edCanvas').style.aspectRatio = `${T.width || 480} / ${T.height || 480}`;
+    $('#edCanvas').classList.toggle('round', !!(S.screen && S.screen.round) && T.width === T.height);
     sel = 'bg'; renderLayers(); renderProps(); refreshEdit();
   } catch (e) { fail(e); }
 }
@@ -465,7 +500,7 @@ $('#addMenu').addEventListener('click', e => {
   T.widgets.push(w); sel = w.id; changed(true); renderProps();
 });
 
-$('#edActivate').onclick = () => api(`themes/${enc(edName)}/activate`, { method: 'POST' }).then(() => { toast('Now on the panel'); pollState(); }).catch(fail);
+$('#edActivate').onclick = () => api(`themes/${enc(edName)}/activate`, { method: 'POST' }).then(() => { toast('Now on the screen'); pollState(); }).catch(fail);
 $('#edDuplicate').onclick = async () => {
   const n = prompt('Name for the copy:', edName + ' copy'); if (!n) return;
   try { edName = await api('themes', { method: 'POST', body: { name: n, from: edName } }); await pollState(); editorOpen(); } catch (e) { fail(e); }
@@ -609,5 +644,64 @@ async function upload(el, target) {
 }
 
 // ---------- boot ----------
+// ---------- first run: pick your cooler ----------
+const BRAND_INFO = {
+  Thermalright: 'Frozen Warframe, GrandVision, Trofeo Vision, Frozen Horizon, Core Vision, AS120 / BA120 Vision and other screens.',
+  NZXT: 'Kraken Z53 / Z63 / Z73, Kraken 2023 and Elite, Kraken 2024 Plus and Elite RGB.',
+  Corsair: 'iCUE Elite LCD and LCD upgrade kit, iCUE LINK LCD, XC7 RGB Elite LCD.',
+};
+// Picking a long bar screen switches to a layout made for it.
+function pickThemeFor(c) {
+  const sc = S.screens.find(x => x.id === c.screen);
+  if (sc && sc.width / sc.height > 1.6 && !c.activeTheme.startsWith('Wide - ') && S.themes.includes('Wide - Dashboard'))
+    c.activeTheme = 'Wide - Dashboard';
+}
+let obShown = false;
+function maybeOnboard() {
+  if (obShown || S.config.brand) return;
+  obShown = true;
+  $('#onboard').hidden = false;
+  obBrands();
+}
+function obBrands() {
+  $('#obTitle').textContent = 'Which cooler do you have?';
+  $('#obSub').textContent = 'Phosphor sets itself up for your screen. You can change this later in Settings.';
+  $('#obBack').hidden = true;
+  $('#obBody').innerHTML = `<div class="ob-brands">${S.brands.map(b =>
+    `<button class="ob-brand" data-brand="${b}"><b>${b}</b><span>${esc(BRAND_INFO[b] || '')}</span></button>`).join('')}</div>`;
+}
+function shapeIcon(x) {
+  const k = 34 / Math.max(x.width, x.height);
+  return `<span class="shape"><i class="${x.round ? 'round' : ''}" style="width:${Math.max(6, x.width * k)}px;height:${Math.max(6, x.height * k)}px"></i></span>`;
+}
+function obScreens(b) {
+  $('#obTitle').textContent = `Which ${b} screen?`;
+  $('#obSub').textContent = 'Not sure? Pick "Detect it", and Phosphor reads the size from the screen when it connects.';
+  $('#obBack').hidden = false;
+  const list = S.screens.filter(x => x.brand === b);
+  $('#obBody').innerHTML = `<div class="ob-screens">
+    <button class="ob-screen" data-screen=""><span class="shape">?</span><span><b>Detect it when connected</b><small>Recommended if you're not sure</small></span></button>
+    ${list.map(x => `<button class="ob-screen" data-screen="${x.id}">${shapeIcon(x)}<span><b>${esc(x.label)}</b><small>${esc(x.examples || '')}</small></span></button>`).join('')}
+  </div>`;
+  $("#obBody").dataset.obPick = b;
+}
+$('#obBody').addEventListener('click', async e => {
+  const br = e.target.closest('[data-brand]');
+  if (br) return obScreens(br.dataset.brand);
+  const sc = e.target.closest('[data-screen]');
+  if (!sc) return;
+  const b = $("#obBody").dataset.obPick;
+  try {
+    await patchConfig(c => { c.brand = b; c.screen = sc.dataset.screen; pickThemeFor(c); });
+    $('#onboard').hidden = true; galleryKey = ''; pollState();
+    toast(`Set up for ${b}. Change it any time in Settings.`);
+  } catch (err) { fail(err); }
+});
+$('#obBack').onclick = obBrands;
+$('#obSkip').onclick = async () => {
+  try { await patchConfig(c => { c.brand = 'Thermalright'; c.screen = ''; }); } catch (e) { /* stays */ }
+  $('#onboard').hidden = true; pollState();
+};
+
 pollState();
 setInterval(pollState, 1000);

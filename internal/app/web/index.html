@@ -26,12 +26,13 @@
   <section id="tab-display" class="tab active">
     <div class="display-grid">
       <div class="card device-card">
-        <div class="device"><img id="livePreview" alt="Live panel preview"></div>
+        <div class="device"><img id="livePreview" alt="Live screen preview"></div>
         <div class="statline" id="statline"></div>
-        <div class="row gap">
+        <div class="row gap wrap center">
           <button id="btnPause" class="btn">Pause</button>
           <button id="btnReconnect" class="btn">Reconnect</button>
-          <button id="btnRestartUsb" class="btn" title="Restarts the panel's USB device; if that's refused or the driver is broken, uninstalls it and scans for hardware changes, like you would in Device Manager">Repair USB device</button>
+          <button id="btnReport" class="btn" title="Opens a pre-filled GitHub report with your screen's USB id, size and Phosphor version, so support for your cooler can be confirmed or fixed">Report my cooler</button>
+          <button id="btnRestartUsb" class="btn" title="Restarts the screen's USB device; if that's refused or the driver is broken, uninstalls it and scans for hardware changes, like you would in Device Manager">Repair USB device</button>
         </div>
       </div>
       <div class="col">
@@ -52,7 +53,7 @@
             </div>
           </div>
           <div class="row gap wrap">
-            <label class="check"><input type="checkbox" id="splash"> Boot animation when the panel connects</label>
+            <label class="check"><input type="checkbox" id="splash"> Boot animation when the screen connects</label>
             <button class="btn small" id="btnSplash">Play it</button>
           </div>
         </div>
@@ -70,7 +71,7 @@
   <section id="tab-editor" class="tab">
     <div class="ed-top card">
       <select id="edTheme"></select>
-      <button class="btn small primary" id="edActivate">Show on panel</button>
+      <button class="btn small primary" id="edActivate">Show on screen</button>
       <button class="btn small" id="edDuplicate">Duplicate</button>
       <button class="btn small" id="edRename">Rename</button>
       <button class="btn small" id="edExport">Export</button>
@@ -96,7 +97,7 @@
         <div id="layers"></div>
       </div>
       <div class="card ed-canvas-card">
-        <div class="ed-canvas" id="edCanvas"><img id="edImg" alt=""><div id="edBoxes"></div></div>
+        <div class="ed-canvas" id="edCanvas"><img id="edImg" alt=""><div id="edGuide" title="Round screen: content outside the circle is pulled in on the device"></div><div id="edBoxes"></div></div>
         <div class="muted center small">Drag to move · click again for the layer underneath · arrow keys nudge (Shift = 10px) · Delete removes</div>
       </div>
       <div class="card ed-props"><h3 id="propsTitle">Properties</h3><div id="props"></div></div>
@@ -135,10 +136,16 @@
         <label class="field">Night brightness <span id="nbVal"></span><input type="range" id="s_nightBrightness" min="0" max="100"></label>
       </div>
       <div class="card">
+        <h3>Your cooler</h3>
+        <label class="field">Brand <select id="s_brand"></select></label>
+        <label class="field">Screen <select id="s_screen"></select></label>
+        <p class="muted small">Sets the preview size and shape, the themes shown first and the help text. When your screen is plugged in, Phosphor uses the size it reports.</p>
+      </div>
+      <div class="card">
         <h3>Reliability</h3>
-        <label class="check"><input type="checkbox" id="s_allowDeviceReset"> Automatically repair the panel's USB device if it stops responding or its driver fails (restart, then uninstall + rescan)</label>
+        <label class="check"><input type="checkbox" id="s_allowDeviceReset"> Automatically repair the screen's USB device if it stops responding or its driver fails (restart, then uninstall + rescan). Thermalright screens only.</label>
         <p class="muted small" id="adminNote"></p>
-        <label class="check"><input type="checkbox" id="s_healthCheck"> Check every 5 minutes that the panel still answers (catches it silently falling back to its logo)</label>
+        <label class="check"><input type="checkbox" id="s_healthCheck"> Check every 5 minutes that the screen still answers (catches it silently falling back to its logo)</label>
         <label class="check"><input type="checkbox" id="s_autostart"> Start with Windows (no UAC prompt)</label>
         <label class="check"><input type="checkbox" id="s_verbose"> Detailed logging</label>
       </div>
@@ -170,6 +177,15 @@
   </section>
 </main>
 <div id="toast"></div>
+<div id="onboard" class="onboard" hidden>
+  <div class="ob-card">
+    <img class="ob-logo" src="logo.png" alt="">
+    <h2 id="obTitle">Which cooler do you have?</h2>
+    <p class="muted" id="obSub">Phosphor sets itself up for your screen. You can change this later in Settings.</p>
+    <div id="obBody"></div>
+    <div class="row gap ob-foot"><button class="btn" id="obBack" hidden>Back</button><span class="grow"></span><button class="btn" id="obSkip">Skip</button></div>
+  </div>
+</div>
 <script src="app.js"></script>
 </body>
 </html>

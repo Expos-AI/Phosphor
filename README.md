@@ -33,7 +33,7 @@ My FW360 Ultra screen kept dropping back to the logo and TRCC would lose it, som
 
 ## What else you get
 
-**Themes that actually look good.** 18 built in, all animated: a reactor core that pulses red when the CPU runs hot, a warp starfield that speeds up with GPU load, Matrix-style digital rain that speeds up with CPU load, plus Cyber Red, RGB Spectrum (to match your fans) and Vaporwave sets.
+**Themes that actually look good.** 21 built in, all animated: a reactor core that pulses red when the CPU runs hot, a warp starfield that speeds up with GPU load, Matrix-style digital rain that speeds up with CPU load, plus Cyber Red, RGB Spectrum (to match your fans) and Vaporwave sets.
 
 <img src="docs/media/showcase.png" alt="Reactor Core, Hyperdrive and digital rain themes">
 
@@ -47,7 +47,7 @@ Smooth gauges, warning values that pulse, glitch/fade/slide/wipe transitions, a 
 
 <img src="docs/media/app-editor.png" alt="Theme editor">
 
-**Not just Thermalright.** Phosphor also drives NZXT Kraken (Z53/Z63/Z73, 2023, Elite, 2024) and Corsair iCUE LCD screens. See [Supported coolers](#supported-coolers).
+**Not just Thermalright.** Phosphor also drives NZXT Kraken (Z53/Z63/Z73, 2023, Elite, 2024) and Corsair iCUE LCD screens. The first time you open it, you pick your brand and screen, and every theme adapts: on round NZXT and Corsair screens everything is kept inside the circle, and long Thermalright bars like the Trofeo Vision get layouts made for them. See [Supported coolers](#supported-coolers).
 
 ## Install (about 2 minutes)
 

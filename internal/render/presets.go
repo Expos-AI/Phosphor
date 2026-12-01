@@ -83,5 +83,5 @@ func Presets() []*Theme {
 		t.Width, t.Height = 480, 480
 		t.Normalize()
 	}
-	return out
+	return append(out, widePresets()...)
 }

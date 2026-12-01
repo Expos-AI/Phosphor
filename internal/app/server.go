@@ -15,6 +15,7 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -22,6 +23,7 @@ import (
 	"time"
 
 	"github.com/Expos-AI/phosphor/internal/logx"
+	"github.com/Expos-AI/phosphor/internal/panel"
 	"github.com/Expos-AI/phosphor/internal/render"
 )
 
@@ -206,6 +208,11 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, a.Plat.Autostart())
+	case path == "report" && r.Method == http.MethodPost:
+		u := reportURL(a)
+		logx.Info("user: opening a device report")
+		_ = a.Plat.OpenPath(u)
+		writeJSON(w, u)
 	case path == "open" && r.Method == http.MethodPost:
 		target := a.DataDir
 		switch r.URL.Query().Get("what") {
@@ -255,6 +262,9 @@ func (s *Server) state(w http.ResponseWriter) {
 		"logPath":    logx.Path(),
 		"setup":      setupStatus(a),
 		"dataDir":    a.DataDir,
+		"screen":     screenInfo(a),
+		"brands":     panel.Brands,
+		"screens":    panel.ScreenChoices,
 	})
 }
 
@@ -351,7 +361,11 @@ func (s *Server) themes(w http.ResponseWriter, r *http.Request, parts []string) 
 		if size < 60 || size > 480 {
 			size = 240
 		}
-		writeJPEG(w, a.RenderThumb(t, size, size*t.Height/max(t.Width, 1)))
+		h := size * t.Height / max(t.Width, 1)
+		if ar, err := strconv.ParseFloat(r.URL.Query().Get("ar"), 64); err == nil && ar > 0.1 && ar < 10 {
+			h = int(float64(size) * ar) // draw at the screen's shape
+		}
+		writeJPEG(w, a.RenderThumb(t, size, max(h, 8)))
 	case sub == "edit.jpg":
 		img, _ := a.RenderEdit(t)
 		var buf bytes.Buffer
@@ -520,4 +534,41 @@ func (s *Server) importTheme(r *http.Request) (string, error) {
 	}
 	logx.Info("theme imported: %s", name)
 	return name, nil
+}
+
+// screenInfo describes the screen the app is drawing for.
+func screenInfo(a *App) map[string]any {
+	p, connected := a.ScreenProfile()
+	vendor := p.Vendor
+	if !connected && a.Config().Brand != "" {
+		vendor = a.Config().Brand
+	}
+	if vendor == "" {
+		vendor = "Thermalright"
+	}
+	return map[string]any{"width": p.Width, "height": p.Height, "round": p.Round,
+		"vendor": vendor, "connected": connected, "label": p.String()}
+}
+
+// reportURL builds a pre-filled GitHub device report. It carries the USB id
+// (not the serial number), the panel line and the app version only.
+func reportURL(a *App) string {
+	st := a.Link.Status()
+	hw := ""
+	if vid, pid, ok := panel.ParseUSBID(st.Device); ok {
+		hw = fmt.Sprintf("USB\\VID_%04X&PID_%04X", vid, pid)
+	}
+	cooler := a.Config().Brand
+	notes := fmt.Sprintf("Phosphor %s\nState: %s\nAuto-recoveries: %d", Version, st.State, st.Recoveries)
+	if st.LastError != "" {
+		notes += "\nLast error: " + st.LastError
+	}
+	q := url.Values{}
+	q.Set("template", "device_report.yml")
+	q.Set("title", "Device report: "+strings.TrimSpace(cooler+" "+st.ProfileText))
+	q.Set("cooler", cooler+" ")
+	q.Set("hwid", hw)
+	q.Set("profile", st.ProfileText)
+	q.Set("notes", notes)
+	return "https://github.com/Expos-AI/phosphor/issues/new?" + q.Encode()
 }

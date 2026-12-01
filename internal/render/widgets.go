@@ -24,9 +24,11 @@ func (r *Renderer) Render(t *Theme, w, h int, c Context) *image.RGBA {
 	c.Value = r.smoothed(t.Name, c.Now, c.Value)
 	r.background(dst, t, c)
 
-	sx := float64(w) / float64(t.Width)
-	sy := float64(h) / float64(t.Height)
-	s := math.Min(sx, sy)
+	lay := newLayout(t, w, h, c)
+	if lay.round {
+		lay.k = lay.circleScale(r, t, c)
+	}
+	s := lay.s
 	usedHist := map[string]bool{}
 	for i := range t.Widgets {
 		wd := &t.Widgets[i]
@@ -36,7 +38,7 @@ func (r *Renderer) Render(t *Theme, w, h int, c Context) *image.RGBA {
 		if wd.Kind == "graph" {
 			usedHist[wd.Sensor] = true
 		}
-		g := geom{x: wd.X * sx, y: wd.Y * sy, w: wd.W * sx, h: wd.H * sy, s: s}
+		g := lay.place(r, wd, c)
 		if wd.Glow > 0 {
 			x, y, bw, bh := r.measure(wd, g, c)
 			box := image.Rect(int(x)-2, int(y)-2, int(x+bw)+3, int(y+bh)+3)
@@ -527,4 +529,103 @@ func (r *Renderer) Boxes(t *Theme, c Context) []Box {
 		out = append(out, Box{ID: wd.ID, X: x, Y: y, W: w, H: h})
 	}
 	return out
+}
+
+// layout maps theme design coordinates onto a screen. A theme drawn for a
+// different shape is fitted, not stretched: on a much wider (or taller)
+// screen the widgets keep their proportions and sit centred while
+// full-screen layers (rain, starfield, grid, scanlines) still fill it. On a
+// round screen anything poking outside the circle is pulled in.
+type layout struct {
+	sx, sy, s float64 // stretch factors and the uniform scale
+	ox, oy    float64 // offset of the fitted design area
+	fit       bool
+	w, h      float64
+	round     bool
+	k         float64 // round-screen shrink factor (0 = none)
+	tw, th    float64
+}
+
+func newLayout(t *Theme, w, h int, c Context) layout {
+	l := layout{sx: float64(w) / float64(t.Width), sy: float64(h) / float64(t.Height),
+		w: float64(w), h: float64(h), tw: float64(t.Width), th: float64(t.Height)}
+	l.s = math.Min(l.sx, l.sy)
+	if c.Raw {
+		return l
+	}
+	l.round = c.Round
+	ratio := (l.w / l.h) / (l.tw / l.th)
+	if ratio > 1.3 || ratio < 1/1.3 {
+		l.fit = true
+		l.ox = (l.w - l.tw*l.s) / 2
+		l.oy = (l.h - l.th*l.s) / 2
+	}
+	return l
+}
+
+// fullLayer reports whether a widget covers (nearly) the whole design area.
+func (l layout) fullLayer(wd *Widget) bool {
+	switch wd.Kind {
+	case "rain", "warp", "scanlines":
+		return true
+	case "grid":
+		return true
+	case "rect", "image", "brackets":
+		return wd.W >= l.tw*0.9
+	}
+	return false
+}
+
+func (l layout) place(r *Renderer, wd *Widget, c Context) geom {
+	if l.fullLayer(wd) {
+		return geom{x: wd.X * l.sx, y: wd.Y * l.sy, w: wd.W * l.sx, h: wd.H * l.sy, s: l.s}
+	}
+	g := l.base(wd)
+	if l.k > 0 && l.k < 1 {
+		cx, cy := l.w/2, l.h/2
+		g = geom{x: cx + (g.x-cx)*l.k, y: cy + (g.y-cy)*l.k, w: g.w * l.k, h: g.h * l.k, s: g.s * l.k}
+	}
+	return g
+}
+
+func (l layout) base(wd *Widget) geom {
+	if l.fit {
+		return geom{x: wd.X*l.s + l.ox, y: wd.Y*l.s + l.oy, w: wd.W * l.s, h: wd.H * l.s, s: l.s}
+	}
+	g := geom{x: wd.X * l.sx, y: wd.Y * l.sy, w: wd.W * l.sx, h: wd.H * l.sy, s: l.s}
+	if wd.Kind == "ring" || wd.Kind == "sun" { // circles stay round
+		g.w, g.h = wd.W*l.s, wd.H*l.s
+	}
+	return g
+}
+
+// circleScale is the single factor (about the screen centre) that brings
+// every widget inside a round screen, with a small margin for the bezel.
+// One factor for the whole theme keeps panels and their contents aligned.
+func (l layout) circleScale(r *Renderer, t *Theme, c Context) float64 {
+	cx, cy := l.w/2, l.h/2
+	rad := math.Min(l.w, l.h) / 2 * 0.95
+	k := 1.0
+	for i := range t.Widgets {
+		wd := &t.Widgets[i]
+		if wd.Hidden || l.fullLayer(wd) {
+			continue
+		}
+		x, y, bw, bh := r.measure(wd, l.base(wd), c)
+		var need float64
+		switch wd.Kind {
+		case "ring", "sun":
+			need = math.Hypot(x+bw/2-cx, y+bh/2-cy) + bw/2
+		default:
+			for _, px := range []float64{x - cx, x + bw - cx} {
+				for _, py := range []float64{y - cy, y + bh - cy} {
+					need = math.Max(need, math.Hypot(px, py))
+				}
+			}
+		}
+		if need > rad {
+			k = math.Min(k, rad/need)
+		}
+	}
+	return math.Max(k, 0.55)
 }

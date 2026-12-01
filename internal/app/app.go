@@ -19,7 +19,7 @@ import (
 	"github.com/Expos-AI/phosphor/internal/sensors"
 )
 
-const Version = "1.4.0"
+const Version = "1.4.1"
 
 // Platform is the OS-specific glue the app needs.
 type Platform interface {
@@ -353,6 +353,27 @@ func (a *App) currentTheme(cfg Config) *render.Theme {
 // theme while the carousel runs).
 func (a *App) ShownTheme() string { a.mu.Lock(); defer a.mu.Unlock(); return a.shownName }
 
+// previewProfile is the size and shape to draw at when no screen is
+// connected, from the brand/screen the user picked.
+func previewProfile(cfg Config) panel.Profile {
+	if sc, ok := panel.ScreenByID(cfg.Screen); ok {
+		return sc.Profile()
+	}
+	if cfg.Brand != "" && cfg.Brand != "Thermalright" {
+		return panel.DefaultScreen(cfg.Brand).Profile()
+	}
+	return panel.ProfileFor(6, 0)
+}
+
+// ScreenProfile is what the app draws for: the connected screen, or the
+// picked one.
+func (a *App) ScreenProfile() (panel.Profile, bool) {
+	if p, _, ok := a.Link.Profile(); ok {
+		return p, true
+	}
+	return previewProfile(a.Config()), false
+}
+
 func (a *App) renderCtx(cfg Config) render.Context {
 	return render.Context{
 		Value:      a.Sensors.Get,
@@ -376,18 +397,20 @@ func (a *App) ffmpeg(hint string) string {
 func (a *App) RenderThumb(t *render.Theme, w, h int) *image.RGBA {
 	c := a.renderCtx(a.Config())
 	c.FFmpeg = ""
+	if p, _ := a.ScreenProfile(); p.Round {
+		c.Round = true
+	}
 	return a.thumbR.Render(t, w, h, c)
 }
 
 // RenderEdit draws the theme being edited, at the panel's canvas size.
 func (a *App) RenderEdit(t *render.Theme) (*image.RGBA, string) {
 	cfg := a.Config()
-	prof, _, ok := a.Link.Profile()
-	if !ok {
-		prof = panel.ProfileFor(6, 0)
-	}
-	w, h := prof.CanvasSize(cfg.Orientation)
-	img := a.editR.Render(t, w, h, a.renderCtx(cfg))
+	// The editor works in the theme's own design space so the drag handles
+	// line up; the shape adaptation shows on the live preview.
+	c := a.renderCtx(cfg)
+	c.Raw = true
+	img := a.editR.Render(t, t.Width, t.Height, c)
 	return img, a.editR.MediaError()
 }
 
@@ -450,10 +473,12 @@ func (a *App) Run(ctx context.Context) {
 		t := a.currentTheme(cfg)
 		prof, gen, connected := a.Link.Profile()
 		if !connected {
-			prof = panel.ProfileFor(6, 0) // draw at FW360 Ultra size for the preview
+			prof = previewProfile(cfg)
 		}
 		w, h := prof.CanvasSize(cfg.Orientation)
-		img := a.Renderer.Render(t, w, h, a.renderCtx(cfg))
+		rc := a.renderCtx(cfg)
+		rc.Round = prof.Round
+		img := a.Renderer.Render(t, w, h, rc)
 		moving := a.Renderer.Busy()
 
 		// Theme changes (manual or carousel) play a transition.
