@@ -4,7 +4,7 @@
 
 Open-source software for AIO cooler screens. Started as a replacement for Thermalright's TRCC (which kept leaving my screen stuck on the logo) and now also drives NZXT Kraken and Corsair LCD screens.
 
-<img src="docs/media/showreel.gif" width="360" alt="Phosphor running on a 480x480 cooler screen">
+<img src="docs/media/showreel.gif" width="320" alt="Phosphor running on a 480x480 cooler screen">
 
 [Download](https://github.com/Expos-AI/phosphor/releases/latest) · [Showreel (mp4)](docs/media/showreel.mp4)
 
