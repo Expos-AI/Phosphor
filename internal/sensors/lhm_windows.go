@@ -244,7 +244,7 @@ func (l *LHM) supervise(ctx context.Context) {
 		}
 		dll := FindLHM(l.dllHint())
 		if dll == "" {
-			l.setStatus("LibreHardwareMonitorLib.dll not found — temperatures, clocks and fan speeds are unavailable (see Settings)")
+			l.setStatus("LibreHardwareMonitorLib.dll not found, so temperatures, clocks and fan speeds are unavailable (see Settings)")
 			select {
 			case <-ctx.Done():
 				return

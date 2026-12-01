@@ -134,7 +134,7 @@ func TestHealthCheckCatchesSilentPanel(t *testing.T) {
 
 func TestBrokenDriverIsReinstalled(t *testing.T) {
 	f := NewFake()
-	f.Problem = 10 // "This device cannot start." — the state from a cold boot
+	f.Problem = 10 // "This device cannot start.", the state from a cold boot
 	l := NewLink(f, Options{Keepalive: 20 * time.Millisecond, AllowDeviceReset: true})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

@@ -1,11 +1,11 @@
 name: Bug report
-description: Something isn't working (screen stuck, sensors missing, crash…)
+description: Screen stuck, sensors missing, crashes, etc.
 labels: [bug]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting! The log file is the most useful thing you can attach. It records every connection step and recovery.
+        The log file is the most useful thing to attach.
   - type: input
     id: cooler
     attributes:

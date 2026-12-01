@@ -1,11 +1,9 @@
 # Contributing
 
-Thanks for helping! A few notes:
+PRs and issues welcome.
 
-- **Device reports are gold.** If you own a Thermalright cooler with an LCD, open a *Device report* issue, even if it just works.
-- **Bugs:** attach `%APPDATA%\Phosphor\logs\phosphor.log`. Nearly every problem can be diagnosed from it.
-- **Code:** `go test -mod=vendor ./...` must pass, and `GOOS=windows go vet -mod=vendor ./...` must be clean.
-  On Linux/macOS, `go run -mod=vendor ./cmd/phosphor` starts a harness with a simulated panel and sensors,
-  so you can work on the UI, renderer and themes without the hardware.
-- **Themes:** built-in themes live in `internal/render/presets*.go`. Please use bundled fonts so they look the same everywhere.
-- **Protocol:** please cite where knowledge comes from (e.g. thermalright-trcc-linux issues) and never copy code from projects with incompatible licences.
+- If you have a Thermalright cooler with a screen, open a Device report issue even if everything works. I only have the one cooler to test on.
+- For bugs, attach `%APPDATA%\Phosphor\logs\phosphor.log`.
+- Before a PR, make sure `go test -mod=vendor ./...` passes and `GOOS=windows go vet -mod=vendor ./...` is clean. `go run -mod=vendor ./cmd/phosphor` on Linux/macOS runs it with a fake panel and sensors, so you don't need the hardware for UI or theme work.
+- Built-in themes are in `internal/render/presets*.go`. Stick to the bundled fonts.
+- If you add protocol stuff, say where you got it from, and don't copy code from projects with incompatible licenses.

@@ -115,7 +115,7 @@ func (r *Renderer) background(dst *image.RGBA, t *Theme, c Context) {
 			return
 		}
 		if c.FFmpeg == "" {
-			r.setErr("videos need ffmpeg.exe — set its location in Settings (TRCC's copy works)")
+			r.setErr("videos need ffmpeg.exe, set its location in Settings (TRCC's copy works)")
 			img = placeholder(w, h)
 			break
 		}

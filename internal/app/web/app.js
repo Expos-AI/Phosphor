@@ -102,9 +102,9 @@ function renderStatus() {
 function renderBanners() {
   const b = [];
   if (S.conflicts && S.conflicts.length)
-    b.push(['bad', `${S.conflicts.join(', ')} is running and holds the panel. Phosphor replaces it.`, 'Close it', 'closeConflicts']);
+    b.push(['bad', `${S.conflicts.join(', ')} is running and has the panel. Close it so Phosphor can use it.`, 'Close it', 'closeConflicts']);
   if (S.panel.state === 'searching' && (Date.now() - new Date(S.panel.since)) > 30000)
-    b.push(['warn', "No panel found. Check the cooler's USB cable is on an internal USB 2.0 header. If Device Manager shows \"Unknown USB Device (Port Reset Failed)\", the screen's controller is hung — shut down, switch the PSU off for 30 seconds, then boot."]);
+    b.push(['warn', "No panel found. Check the cooler's USB cable is on an internal USB 2.0 header. If Device Manager shows \"Unknown USB Device (Port Reset Failed)\", the screen's controller is hung. Shut down, switch the PSU off for 30 seconds, then boot."]);
   const lhm = S.providers['LibreHardwareMonitor'];
   if (lhm && lhm !== 'ok' && !lhm.startsWith('starting'))
     b.push(['warn', S.setup && S.setup.running ? 'Setting up sensors: ' + S.setup.step
@@ -113,7 +113,7 @@ function renderBanners() {
       S.setup && S.setup.running ? 'Details' : lhm.startsWith('stopped') ? 'Repair' : 'Set up automatically',
       S.setup && S.setup.running ? 'goSettings' : 'runSetup']);
   if (S.mediaError) b.push(['warn', 'Background: ' + S.mediaError]);
-  if (!S.admin) b.push(['info', 'Not running as administrator — automatic USB device restarts and CPU temperatures need it.']);
+  if (!S.admin) b.push(['info', 'Not running as admin. USB auto-repair and CPU temps need admin rights.']);
   $('#banners').innerHTML = b.map(([k, msg, btn, act]) =>
     `<div class="banner ${k}"><span>${esc(msg)}</span>${btn ? `<button class="btn small" data-act="${act}">${btn}</button>` : ''}</div>`).join('');
 }
@@ -269,7 +269,7 @@ function fillSettings() {
   $('#qVal').textContent = c.quality; $('#nbVal').textContent = c.nightBrightness + '%';
   $('#s_carouselThemes').innerHTML = S.themes.map(n => `<label class="check"><input type="checkbox" value="${esc(n)}" ${c.carouselThemes?.includes(n) ? 'checked' : ''}> ${esc(n)}</label>`).join('');
   $('#lhmFound').textContent = S.lhm ? 'Using: ' + S.lhm : 'LibreHardwareMonitorLib.dll not found yet.';
-  $('#ffFound').textContent = S.ffmpeg ? 'Using: ' + S.ffmpeg : 'ffmpeg.exe not found — video backgrounds disabled.';
+  $('#ffFound').textContent = S.ffmpeg ? 'Using: ' + S.ffmpeg : 'ffmpeg.exe not found, so video backgrounds are off.';
   $('#adminNote').textContent = S.admin ? 'Running as administrator.' : 'Needs Phosphor to run as administrator (it does when started normally).';
 }
 $('#s_quality').oninput = e => $('#qVal').textContent = e.target.value;
@@ -522,12 +522,12 @@ const getK = (o, k) => k.split('.').reduce((a, p) => a?.[p], o);
 function setK(o, k, v) { const p = k.split('.'); let a = o; for (const x of p.slice(0, -1)) a = a[x] = a[x] || {}; a[p.at(-1)] = v; }
 
 function sensorOptions(cur) {
-  let g = '', out = '<option value="">— choose —</option>';
+  let g = '', out = '<option value="">Pick a sensor</option>';
   const keys = new Set();
   for (const r of readings) {
     if (r.group !== g) { if (g) out += '</optgroup>'; g = r.group; out += `<optgroup label="${esc(g)}">`; }
     keys.add(r.key);
-    out += `<option value="${esc(r.key)}" ${r.key === cur ? 'selected' : ''}>${esc(r.label)} — ${fmt(r.value)} ${esc(r.unit)}</option>`;
+    out += `<option value="${esc(r.key)}" ${r.key === cur ? 'selected' : ''}>${esc(r.label)} (${fmt(r.value)} ${esc(r.unit)})</option>`;
   }
   if (g) out += '</optgroup>';
   if (cur && !keys.has(cur)) out += `<option value="${esc(cur)}" selected>${esc(cur)} (no reading yet)</option>`;
@@ -558,7 +558,7 @@ function fieldHTML(f, obj) {
     case 'sensor': input = `<select data-k="${f.key}">${sensorOptions(v)}</select>`; break;
     case 'font': input = `<select data-k="${f.key}"><option value="">Default (Go Medium)</option>${fonts.map(n => `<option ${n === v ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select>`; break;
     case 'clock': input = `<input type="text" data-k="${f.key}" value="${esc(v || 'HH:mm')}" list="clockList"><datalist id="clockList">${CLOCKS.map(c => `<option value="${c}">`).join('')}</datalist>`; break;
-    case 'media': input = `<div class="colorf"><select data-k="${f.key}"><option value="">— none —</option>${media.map(m => `<option ${m === v ? 'selected' : ''}>${esc(m)}</option>`).join('')}</select><label class="btn small">Upload<input type="file" data-upload="${f.key}" hidden></label></div>`; break;
+    case 'media': input = `<div class="colorf"><select data-k="${f.key}"><option value="">None</option>${media.map(m => `<option ${m === v ? 'selected' : ''}>${esc(m)}</option>`).join('')}</select><label class="btn small">Upload<input type="file" data-upload="${f.key}" hidden></label></div>`; break;
     default: input = `<input type="text" data-k="${f.key}" value="${esc(v ?? '')}">`;
   }
   return `<label class="field"${wide}>${f.label}${f.hint ? ` <span class="muted">(${f.hint})</span>` : ''}${input}</label>`;

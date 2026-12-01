@@ -1,179 +1,113 @@
-<div align="center">
-
-<img src="build/icon.png" width="96" alt="Phosphor icon">
+<p align="center"><img src="build/icon.png" width="96" alt=""></p>
 
 # Phosphor
 
-**An open-source replacement for Thermalright's TRCC that keeps your cooler's LCD screen working.**
+Replacement for Thermalright's TRCC software. Drives the LCD on Thermalright AIO coolers and keeps it from getting stuck on the THERMALRIGHT logo.
 
-Self-healing USB connection · live hardware sensors · animated themes with neon glow · a drag-and-drop theme editor
+<img src="docs/media/showreel.gif" width="360" alt="Phosphor running on a 480x480 cooler screen">
 
-<img src="docs/media/showreel.gif" width="360" alt="Phosphor running on a 480×480 cooler screen: boot animation, Reactor Core, Hyperdrive, digital rain, Spectrum and Vaporwave themes with glitch and wipe transitions">
+[Download](https://github.com/Expos-AI/phosphor/releases/latest) · [Showreel (mp4)](docs/media/showreel.mp4)
 
-[**⬇ Download the latest release**](https://github.com/Expos-AI/phosphor/releases/latest) · [Watch the showreel (MP4)](docs/media/showreel.mp4)
+Not affiliated with Thermalright. Still beta, and I've only tested it on my own cooler (Frozen Warframe 360 Ultra ARGB).
 
-</div>
+## Why I made this
 
-> [!NOTE]
-> Phosphor is an unofficial community project. It is **not affiliated with or endorsed by Thermalright**.
-> It is currently in **beta** and has been tested on one cooler model (see [Supported devices](#supported-devices)).
+My FW360 Ultra screen kept dropping back to the logo and TRCC would lose it, sometimes for days. The only fix was going into Device Manager, uninstalling USBDISPLAY and scanning for hardware changes. Every time. So I wrote my own app that does that for you and doesn't fall over.
 
----
+## What it does
 
-## Why
+**Keeps the screen connected.** The panel goes back to the logo 2-3 seconds after it stops getting frames, so Phosphor keeps feeding it and watches for problems:
 
-Thermalright's TRCC has a habit of **losing its connection to the screen and leaving it stuck on the THERMALRIGHT logo**,
-sometimes for days. The usual fix is a trip to Device Manager to uninstall the device and scan for hardware changes.
-Phosphor was built to handle that automatically, and to be a lot nicer to use while it's at it.
+- panel not there yet: checks every 2s and connects when it shows up
+- frame fails: resets the USB pipe and retries
+- keeps failing: reopens the device
+- controller stuck: restarts the USB device, and if Windows won't, uninstalls it and rescans (the Device Manager fix, automatically)
+- driver error after a cold boot: finds it and repairs it
+- panel stops responding: caught by a health check every 5 min
+- PC wakes from sleep: reconnects
+- TRCC still open: offers to close it
 
-## Highlights
+Everything gets logged on the Activity log page.
 
-### 🛡️ A connection that repairs itself
-The panel goes back to its logo about 2–3 seconds after frames stop arriving. Phosphor keeps sending frames and watches the connection:
+**Sensors.** CPU temp/usage/clock/power, GPU temp/hotspot/usage/clocks/VRAM/power/fan, RAM usage and speed, disk temps and activity, network up/down, CPU fan, AIO pump, case fans, motherboard and coolant temps. Uses LibreHardwareMonitor, which the app downloads for you with one click.
 
-| Problem | What Phosphor does |
-|---|---|
-| Panel not plugged in yet, or still starting up | Checks every 2 seconds and connects as soon as it appears |
-| A frame fails to send | Resets the USB pipe and retries |
-| Frames keep failing | Reopens the device and starts a new connection |
-| The panel's controller is stuck | **Restarts the USB device**, and if Windows refuses, **uninstalls it and scans for hardware changes** |
-| Device Manager shows a driver error after a cold boot | Spots it (even though the panel has vanished from the normal device list) and repairs it |
-| The panel quietly stops answering | A health check every 5 minutes catches it |
-| PC wakes from sleep | Reconnects right away |
-| TRCC is still running | Shows a one-click **Close it** button |
+**Themes.** 18 built in:
 
-Everything is recorded in an in-app activity log, so you can always see what happened and why.
+- Reactor Core and Hyperdrive (the starfield speeds up with GPU load)
+- Matrix and Cyber Red digital rain (speeds up with CPU load)
+- Cyber Red, Spectrum (RGB gradients to match your fans) and Vaporwave sets
+- 5 plain ones
 
-### 🌈 Themes worth looking at
-
-<img src="docs/media/showcase.png" alt="Reactor Core, Hyperdrive, Matrix digital rain and Cyber Red rain themes">
-
-18 built-in themes in six families:
-- **Showcase:** *Reactor Core* (rotating shield rings; the core pulses red when the CPU runs hot) and *Hyperdrive* (a warp starfield that speeds up with GPU load).
-- **Matrix and Cyber Red Rain:** falling code that speeds up with CPU load.
-- **Cyber Red:** segmented heat gauges, HUD corner brackets, red/cyan glitch text and scanlines.
-- **Spectrum:** dark, techy RGB gradients that flow around the gauges to match RGB fans.
-- **Vaporwave:** a striped synthwave sun, a scrolling neon grid floor and neon-outline clocks.
-- **Classic:** five clean everyday layouts.
+<img src="docs/media/showcase.png" alt="Reactor Core, Hyperdrive and digital rain themes">
 
 <img src="docs/media/themes.png" alt="Cyber Red, Spectrum and Vaporwave themes">
 
-### ✨ Effects and polish
-- **Vivid boost** brightens mid-tones and enriches colour, so the fixed-brightness panel looks brighter.
-- A **boot animation** plays when the panel connects.
-- **Theme transitions:** glitch, fade, slide or wipe.
-- Gauges and numbers **glide** to new values instead of jumping.
-- **Alerts pulse** like a heartbeat when a value crosses its warning level.
-- A **theme carousel** and **night-time dimming**.
+Also: a Vivid setting that makes the panel look brighter, a boot animation, transitions between themes (glitch, fade, slide, wipe), gauges that slide instead of jumping, warning values that pulse, a theme carousel and night dimming.
 
-### 🎨 A real theme editor
+**Theme editor.** Drag stuff around on a live preview. Sensor readouts, ring and bar gauges, graphs, clocks, text, images, digital rain, starfield, synthwave sun, grid floor, and so on. Backgrounds can be a color, gradient, image, GIF, video or a piece of your desktop. Comes with 8 fonts and can use any font you have installed. Themes export/import as .zip.
 
-<img src="docs/media/app-editor.png" alt="The theme editor">
-
-Drag widgets around a live preview and set every property on the right.
-
-**Widgets:** sensor values, ring/bar gauges, history graphs, clocks, text, images, rectangles, HUD brackets, a synthwave sun, a neon grid floor, scanlines, digital rain, a warp starfield and spinning rings.
-
-**Effects:** flowing gradients, neon glow, glitch-split text and segmented gauges.
-
-**Backgrounds:** a colour, a gradient, an image, an animated GIF, a video, or a mirrored region of your desktop.
-
-**Fonts:** eight display fonts are bundled, and any installed Windows font works too.
-
-Themes export and import as `.zip` files.
-
-### 📊 Every reading cooler screens usually show
-- **CPU:** temperature (package and CCDs), usage, clock, power and voltage.
-- **GPU:** temperature, hot spot, usage, core and memory clocks, VRAM, power and fan.
-- **Memory:** usage, speed and temperature.
-- **Storage:** temperature, activity, throughput and space used.
-- **Network:** upload and download speeds, plus totals.
-- **Fans:** CPU fan, **AIO pump** and case fans.
-- **Other:** motherboard and coolant temperatures, plus the time and date.
-
-The friendly keys pick the right sensor for you; for example, `gpu.temp` prefers your graphics card over the CPU's integrated graphics.
-
-<img src="docs/media/app-display.png" alt="The Display page">
+<img src="docs/media/app-editor.png" alt="Theme editor">
 
 ## Install
 
-1. **Quit TRCC** from its tray icon and turn off its autostart. Only one program can drive the panel at a time.
-2. Download `Phosphor-windows-x64.zip` from [**Releases**](https://github.com/Expos-AI/phosphor/releases/latest) and unzip it anywhere.
-3. Run `Phosphor.exe`. It asks for administrator rights, which it needs to repair the USB device and read CPU temperatures (TRCC needs them too).
-   - The exe isn't code-signed yet, so Windows SmartScreen may warn you. Click **More info → Run anyway**.
-     Every release is built from this repository by GitHub Actions and comes with SHA-256 checksums.
-4. Click **Set up automatically** in the yellow banner. This is a one-time download of the open-source
-   [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) library from NuGet and its signed
-   [PawnIO](https://github.com/namazso/PawnIO.Setup) driver. It's the only time Phosphor goes online.
-5. Turn on **Settings → Start with Windows**. This creates a logon task with no UAC prompt, so Phosphor is running
-   (and repairing the panel if needed) before you look at the screen.
+1. Close TRCC and turn off its startup entry. Only one program can talk to the panel.
+2. Grab `Phosphor-windows-x64.zip` from [Releases](https://github.com/Expos-AI/phosphor/releases/latest) and unzip it.
+3. Run `Phosphor.exe`. It needs admin to repair the USB device and read CPU temps (same as TRCC). It isn't code signed, so SmartScreen will probably complain: More info > Run anyway. Releases are built by GitHub Actions from this repo and have SHA-256 checksums.
+4. Click **Set up automatically** in the yellow banner. That downloads LibreHardwareMonitor from NuGet and the PawnIO driver from GitHub. This is the only time the app goes online.
+5. Turn on Settings > Start with Windows.
 
-**Upgrading from FrostPanel** (the old name)? Just run Phosphor.exe. It closes the old app and brings your settings, themes, sensor setup and autostart across.
+Closing the window leaves it in the tray. Use Exit in the tray menu to quit.
 
-Closing the window keeps Phosphor running in the tray. Use the tray icon's **Exit** to quit.
+Coming from FrostPanel (the old name)? Just run Phosphor.exe and your settings come over.
 
-## Supported devices
+<img src="docs/media/app-display.png" alt="Display page">
 
-Phosphor drives the Thermalright **bulk-USB LCD panels**, USB ID **`87AD:70DB`**, which Device Manager shows as **USBDISPLAY**.
+## Supported coolers
 
-| Cooler | Panel | Status |
-|---|---|---|
-| Frozen Warframe 360 Ultra ARGB | 480×480, PM 6 | ✅ Tested |
-| GrandVision 360, Mjolnir Vision 360, Wonder Vision Pro 360, and others on `87AD:70DB` | various | 🟡 Should work, untested ([please report](../../issues/new?template=device_report.yml)) |
-| Coolers on `0416:5302` / `0402:3922` / other IDs (HID or SCSI panels) | — | ❌ Not supported yet |
+Anything with the bulk USB panel, ID `87AD:70DB` (shows up as USBDISPLAY in Device Manager).
 
-To check yours, open Device Manager, find **USBDISPLAY**, then go to Properties → Details → Hardware Ids.
+| Cooler | Status |
+|---|---|
+| Frozen Warframe 360 Ultra ARGB (480x480) | works, tested |
+| GrandVision 360, Mjolnir Vision 360, Wonder Vision Pro 360, other 87AD:70DB | should work, not tested. [Let me know](../../issues/new?template=device_report.yml) |
+| 0416:5302, 0402:3922 and other IDs (HID/SCSI panels) | not supported yet |
+
+To check yours: Device Manager > USBDISPLAY > Properties > Details > Hardware Ids.
 
 ## Troubleshooting
 
-- **The Display page shows exactly what Phosphor sees:** *Looking for the panel*, *Connecting*, *Streaming* or *Recovering*,
-  plus the last error and how many times it auto-recovered.
-- **"Unknown USB Device (Port Reset Failed)" / Code 43** means the screen's controller has locked up below where any software can reach.
-  Shut down, switch the PSU off for 30 seconds, and boot. If it keeps happening, reseat the cooler's internal USB 2.0 header cable.
-- **Upside-down or sideways image:** change **Orientation** on the Display page.
-- **Asking for help:** attach `%APPDATA%\Phosphor\logs\phosphor.log` to an [issue](../../issues/new/choose).
-  It contains your Windows username in file paths; edit that out if you like.
+- The Display page shows what state it's in (looking for panel, connecting, streaming, recovering), the last error and how many times it recovered.
+- **Unknown USB Device (Port Reset Failed) / Code 43**: the screen's controller is locked up and no software can fix that. Shut down, flip the PSU off for 30 seconds, boot back up. If it keeps happening, reseat the cooler's USB 2.0 header cable.
+- Image upside down or sideways: change Orientation on the Display page.
+- Opening an issue: attach `%APPDATA%\Phosphor\logs\phosphor.log`. It has your Windows username in some paths, so edit that out if you care.
 
-## Privacy and safety
+## Privacy
 
-- **No telemetry, and no network access** except the sensor download, which only happens when you click it
-  (HTTPS, nuget.org and github.com only, with the host checked).
-- The UI is served on `127.0.0.1` only, behind a random per-run token.
-- **No drivers installed by Phosphor.** The panel already uses Microsoft's built-in WinUSB driver.
-  (The optional PawnIO driver for CPU temperatures has its own installer, which you approve.)
-- It's a single executable. Settings and themes live in `%APPDATA%\Phosphor\`.
+No telemetry. Nothing goes online except the sensor download when you click it (nuget.org and github.com only). The UI runs on 127.0.0.1 with a random token. Phosphor doesn't install any drivers itself; the panel uses Windows' built-in WinUSB driver, and PawnIO has its own installer you click through. Settings and themes are in `%APPDATA%\Phosphor`.
 
-## Building from source
+## Building
 
-Phosphor is written in Go with no C compiler needed. All dependencies are vendored.
+Go, no cgo, dependencies vendored.
 
 ```sh
-# Windows exe (from any OS)
+# Windows exe (cross-compiles from anywhere)
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -mod=vendor -trimpath -ldflags "-s -w -H windowsgui" -o Phosphor.exe ./cmd/phosphor
 
-# Development harness (Linux/macOS): simulated panel and sensors, UI at http://127.0.0.1:8790
+# dev mode on Linux/macOS with a fake panel and sensors, UI at http://127.0.0.1:8790
 go run -mod=vendor ./cmd/phosphor
 
-# Tests
 go test -mod=vendor ./...
 ```
 
-How the code is organised:
-- `internal/panel`: the USB protocol, the WinUSB transport and the self-healing connection.
-- `internal/render`: the renderer, effects and themes.
-- `internal/sensors`: Windows performance counters and the LibreHardwareMonitor helper process.
-- `internal/lhmget`: the NuGet installer.
-- `internal/app`: the app core, local HTTP API and web UI.
-- `cmd/phosphor`: the tray icon, WebView2 window and Windows integration.
+Layout: `internal/panel` USB protocol and reconnect logic, `internal/render` renderer and themes, `internal/sensors` sensor readers, `internal/lhmget` NuGet downloader, `internal/app` app core and web UI, `cmd/phosphor` tray, window and Windows stuff.
 
 ## Credits
 
-- The panel protocol (handshake, frame header, resolution table and the FW360 Ultra's 180° mount) was learned from
-  [**thermalright-trcc-linux**](https://github.com/Lexonight1/thermalright-trcc-linux) by Lexonight1. No code was copied from it.
-- Sensors: [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) (MPL-2.0), downloaded at runtime and not bundled.
-- Fonts: Orbitron, Rajdhani, Share Tech Mono, Audiowide, Monoton and VT323 (SIL OFL 1.1), plus the Go fonts (BSD).
-- Libraries: golang.org/x/image, x/sys and x/text (BSD-3-Clause), and jchv/go-webview2 and go-winloader (MIT).
+- Panel protocol figured out from [thermalright-trcc-linux](https://github.com/Lexonight1/thermalright-trcc-linux) by Lexonight1 (no code copied).
+- [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) (MPL-2.0) for sensors, downloaded at runtime.
+- Fonts: Orbitron, Rajdhani, Share Tech Mono, Audiowide, Monoton, VT323 (OFL), Go fonts (BSD).
+- golang.org/x/image, x/sys, x/text (BSD), go-webview2 and go-winloader (MIT).
 
 ## License
 
-[MIT](LICENSE). Third-party notices are in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
+[MIT](LICENSE). See [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).

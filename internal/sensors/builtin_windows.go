@@ -55,7 +55,7 @@ type counter struct {
 
 // Builtin reads what Windows itself knows (Performance Counters + memory),
 // with no driver: CPU/GPU load, CPU effective clock, RAM, disk and network.
-// It has no temperatures — those come from LibreHardwareMonitor.
+// It has no temperatures, those come from LibreHardwareMonitor.
 type Builtin struct {
 	mu       sync.Mutex
 	query    uintptr

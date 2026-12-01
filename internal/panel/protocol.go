@@ -1,5 +1,5 @@
 // Package panel talks to Thermalright "USBLCDNew" bulk-USB LCD panels
-// (USB 87AD:70DB — Frozen Warframe Ultra, GrandVision, Mjolnir Vision, ...).
+// (USB 87AD:70DB: Frozen Warframe Ultra, GrandVision, Mjolnir Vision, ...).
 //
 // Wire protocol (as documented by the open-source thermalright-trcc-linux
 // project from TRCC's USBLCDNEW component):

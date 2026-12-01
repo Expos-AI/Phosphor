@@ -1,5 +1,5 @@
 name: Device report
-description: Tell us whether Phosphor works with your cooler
+description: Does Phosphor work with your cooler?
 labels: [device]
 body:
   - type: input
