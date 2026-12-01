@@ -1,37 +1,41 @@
 <p align="center">
-  <img src="docs/media/banner.jpg" alt="Phosphor: your cooler screen, always on">
+  <img src="docs/media/banner.jpg" alt="Phosphor: your cooler screen, zero bloat. Thermalright, NZXT and Corsair.">
 </p>
 
 <p align="center">
   <a href="https://github.com/Expos-AI/phosphor/releases/latest"><img src="https://img.shields.io/github/v/release/Expos-AI/phosphor?include_prereleases&label=download&style=for-the-badge&color=ff7a00" alt="Download"></a>
-  <img src="https://img.shields.io/badge/windows-10%20%7C%2011-39ff9c?style=for-the-badge" alt="Windows 10 and 11">
+  <img src="https://img.shields.io/badge/works%20with-Thermalright%20%C2%B7%20NZXT%20%C2%B7%20Corsair-39ff9c?style=for-the-badge" alt="Works with Thermalright, NZXT and Corsair">
   <img src="https://img.shields.io/badge/license-MIT-ff2a6d?style=for-the-badge" alt="MIT license">
 </p>
 
-**Is your AIO's screen stuck on the THERMALRIGHT logo again?** TRCC loses the screen, and the only fix is Device Manager: uninstall USBDISPLAY, scan for hardware changes, restart TRCC, repeat next week. Phosphor does that for you, automatically, the moment it happens. You just see your temps.
+**Phosphor runs the screen on your AIO cooler without the brand's own app.** Thermalright, NZXT Kraken or Corsair iCUE LCD: one small, free program shows your temps with themes that actually look good, and then gets out of your way.
 
-It's free, it's one small .exe, and it makes the screen look a lot better while it's at it.
+- **Light, no BS.** One 11 MB .exe. No installer, no account, no telemetry, no ads, no updater running in the background. It sits in the tray, and the only time it goes online is the one-time sensor download, when you click it.
+- **Three big brands, one app.** Thermalright (all five of its screen types), NZXT Kraken (Z53/Z63/Z73, 2023, Elite, 2024) and Corsair iCUE LCD. Pick your cooler the first time you open it.
+- **Fits your screen.** Square, round or a long bar: every theme adapts, so nothing gets cut off by a round Kraken or stretched across a Trofeo Vision.
+- **Never stuck on the logo.** If your Thermalright screen drops back to the logo, Phosphor repairs the connection itself. No more Device Manager. [How it works](#the-thermalright-stuck-screen-fix)
+- **Looks incredible.** 21 animated themes, smooth gauges, glitch transitions and a drag-and-drop theme editor.
 
-<sub>Not affiliated with Thermalright, NZXT or Corsair. Beta: tested on my own FW360 Ultra; other coolers are supported but untested so far.</sub>
+<sub>Not affiliated with Thermalright, NZXT or Corsair. Beta: tested on my own Thermalright FW360 Ultra; the other coolers follow protocols documented by other open-source projects and are untested so far. [Tell me how yours goes](../../issues/new?template=device_report.yml).</sub>
 
 <p align="center">
-  <img src="docs/media/showreel.gif" width="320" alt="Phosphor running on a 480x480 cooler screen">
-  <br><sub>Real output at 480x480, the FW360 Ultra's resolution. <a href="docs/media/showreel.mp4">Watch as video</a></sub>
+  <img src="docs/media/showreel.gif" width="320" alt="Phosphor's themes on a 480x480 cooler screen">
+  <br><sub>Real output at 480x480. <a href="docs/media/showreel.mp4">Watch as video</a></sub>
 </p>
 
-## How it fixes the stuck screen
+<img src="docs/media/shapes.jpg" alt="Themes on round NZXT and Corsair screens and on long Thermalright bar screens">
+
+## The Thermalright stuck-screen fix
 
 <img src="docs/media/fix.jpg" alt="Before: Device Manager, uninstall, rescan, restart TRCC, every time. With Phosphor: it resets, reconnects, restarts or reinstalls the USB device on its own and the screen comes back.">
 
-The screen falls back to the logo 2 to 3 seconds after it stops getting frames. Phosphor keeps feeding it, watches every frame, and works its way up the list above until the screen is back. Each step is logged on the Activity page, so you can see exactly what happened.
-
-Thermalright AIO with a screen and TRCC giving you trouble? This is what it's for.
+Thermalright screens fall back to the logo 2 to 3 seconds after they stop getting frames, and TRCC often can't get them back. Phosphor keeps feeding the screen, watches every frame, and works its way up the list above until it's back. Each step is logged on the Activity page, so you can see exactly what happened.
 
 ## Why I made this
 
-My FW360 Ultra screen kept dropping back to the logo and TRCC would lose it, sometimes for days. I got sick of the Device Manager routine, so I wrote an app that does it for me and doesn't fall over. Then I made it look good.
+My FW360 Ultra screen kept dropping back to the logo and TRCC would lose it, sometimes for days. I got sick of the Device Manager routine, so I wrote an app that does it for me and doesn't fall over. Then I made it look good, and then I made it work with NZXT and Corsair too, because plenty of people don't want CAM or iCUE running just for a screen.
 
-## What else you get
+## Themes, sensors and the editor
 
 **Themes that actually look good.** 21 built in, all animated: a reactor core that pulses red when the CPU runs hot, a warp starfield that speeds up with GPU load, Matrix-style digital rain that speeds up with CPU load, plus Cyber Red, RGB Spectrum (to match your fans) and Vaporwave sets.
 
@@ -46,8 +50,6 @@ Smooth gauges, warning values that pulse, glitch/fade/slide/wipe transitions, a 
 **Make your own.** A drag-and-drop editor with a live preview: gauges, graphs, clocks, text, images, GIF or video backgrounds, even a mirrored piece of your desktop. 8 fonts included, or use any you have installed. Share themes as .zip files.
 
 <img src="docs/media/app-editor.png" alt="Theme editor">
-
-**Not just Thermalright.** Phosphor also drives NZXT Kraken (Z53/Z63/Z73, 2023, Elite, 2024) and Corsair iCUE LCD screens. The first time you open it, you pick your brand and screen, and every theme adapts: on round NZXT and Corsair screens everything is kept inside the circle, and long Thermalright bars like the Trofeo Vision get layouts made for them. See [Supported coolers](#supported-coolers).
 
 ## Install (about 2 minutes)
 
