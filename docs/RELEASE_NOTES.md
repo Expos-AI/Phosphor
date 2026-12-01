@@ -1,3 +1,12 @@
+## Phosphor 1.3.2 (beta)
+
+A security and maintenance update. If you're on 1.3.1, just replace `Phosphor.exe`; your settings stay as they are.
+
+- **Security:** updated the `golang.org/x/image` library from v0.24.0 to v0.48.0, which fixes CVE-2026-46599 (PackBits decompression in the TIFF decoder) and an out-of-memory bug from crafted TIFF files. Phosphor never reads TIFF files, so 1.3.1 wasn't exposed in practice, but there's no reason to ship the old code.
+- Built with Go 1.26 and the latest GitHub Actions. Dependabot now watches the project for library updates.
+
+---
+
 ## Phosphor 1.3.1 (beta)
 
 The first public release under the name **Phosphor** (it was called FrostPanel during development).
