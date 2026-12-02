@@ -171,3 +171,60 @@ func TestVetoedRestartFallsBackToReinstall(t *testing.T) {
 	})
 	waitFor(t, "streaming again", 10*time.Second, func() bool { return l.Status().State == StateStreaming })
 }
+
+func TestNoRepairWhileBlocked(t *testing.T) {
+	f := NewFake()
+	f.FailWrites = 1 << 20 // every write fails, as when TRCC fights for the panel
+	l := NewLink(f, Options{Keepalive: 20 * time.Millisecond, AllowDeviceReset: true,
+		Blocked: func() string { return "TRCC.exe" }})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go l.Run(ctx)
+	go func() {
+		for ctx.Err() == nil {
+			if _, gen, ok := l.Profile(); ok {
+				l.Submit([]byte{1, 2, 3}, gen)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+	time.Sleep(4 * time.Second)
+	f.mu.Lock()
+	r, ri := f.Restarts, f.Reinstalls
+	f.mu.Unlock()
+	if r != 0 || ri != 0 {
+		t.Fatalf("repaired a device another program holds: %d restarts, %d reinstalls", r, ri)
+	}
+	if st := l.Status(); st.LastError != "TRCC.exe is using the screen" {
+		t.Fatalf("last error %q", st.LastError)
+	}
+}
+
+func TestRepairsAreRateLimited(t *testing.T) {
+	f := NewFake()
+	f.FailWrites = 1 << 20
+	f.VetoRestart = true
+	l := NewLink(f, Options{Keepalive: 20 * time.Millisecond, AllowDeviceReset: true})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go l.Run(ctx)
+	go func() {
+		for ctx.Err() == nil {
+			if _, gen, ok := l.Profile(); ok {
+				l.Submit([]byte{1, 2, 3}, gen)
+			}
+			// keep the panel failing even after a reinstall resets it
+			f.mu.Lock()
+			f.FailWrites = 1 << 20
+			f.mu.Unlock()
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+	time.Sleep(12 * time.Second)
+	f.mu.Lock()
+	ri := f.Reinstalls
+	f.mu.Unlock()
+	if ri > 1 {
+		t.Fatalf("%d reinstalls in 12s; a failing panel must not be hammered", ri)
+	}
+}

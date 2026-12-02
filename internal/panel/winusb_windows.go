@@ -263,7 +263,7 @@ func openPath(path string) (*winusbTransport, error) {
 		if errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
 			// Either another program holds it (TRCC's USBLCDNEW.exe) or the
 			// device's driver is in a bad state; the watchdog repairs the latter.
-			return nil, fmt.Errorf("Windows denied access to the panel (another program holds it, or its driver is stuck): %w", err)
+			return nil, fmt.Errorf("Windows denied access to the screen; another program (usually TRCC) holds it (%w): %w", ErrBusy, err)
 		}
 		return nil, fmt.Errorf("CreateFile: %w", err)
 	}

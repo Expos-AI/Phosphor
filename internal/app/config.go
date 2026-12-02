@@ -35,6 +35,10 @@ type Config struct {
 	Brand  string `json:"brand"`
 	Screen string `json:"screen"`
 
+	// CloseTRCC closes TRCC whenever it starts: two programs driving the
+	// same screen make it reject commands and drop out.
+	CloseTRCC bool `json:"closeTRCC"`
+
 	AllowDeviceReset bool   `json:"allowDeviceReset"`
 	HealthCheck      bool   `json:"healthCheck"`
 	LHMPath          string `json:"lhmPath"`
@@ -46,7 +50,7 @@ func defaultConfig() Config {
 	return Config{
 		ActiveTheme: "Dual Rings", Brightness: 100, FPS: 10, VideoFPS: 24, Quality: 90,
 		CarouselSeconds: 30, NightStart: "23:00", NightEnd: "07:00", NightBrightness: 25,
-		AllowDeviceReset: true, HealthCheck: true,
+		AllowDeviceReset: true, HealthCheck: true, CloseTRCC: true,
 		Vivid: 30, Transition: "glitch", Splash: true,
 	}
 }

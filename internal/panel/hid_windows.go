@@ -91,7 +91,7 @@ func openHIDPath(path string) (*hidTransport, error) {
 		windows.FILE_FLAG_OVERLAPPED, 0)
 	if err != nil {
 		if errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
-			return nil, fmt.Errorf("Windows denied access to the screen (its own software may be holding it): %w", err)
+			return nil, fmt.Errorf("Windows denied access to the screen; its own software may be holding it (%w): %w", ErrBusy, err)
 		}
 		return nil, fmt.Errorf("open HID: %w", err)
 	}

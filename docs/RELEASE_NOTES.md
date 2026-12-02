@@ -1,3 +1,13 @@
+## Phosphor 1.4.2 (beta)
+
+A reliability fix for Thermalright screens. Recommended for everyone.
+
+- **Phosphor no longer fights TRCC.** If TRCC is running (for example from its startup entry), both apps write to the screen and it starts rejecting commands. Phosphor used to treat that as a broken screen and keep reinstalling the USB device. Now it closes TRCC automatically (you can turn that off in Settings > Reliability) and never restarts or reinstalls a device another app is holding.
+- **Gentler repairs.** Device restarts are at least 30 seconds apart, and reinstalls at least 90 seconds apart with at most 3 in 20 minutes. Hammering a struggling controller with repairs can push it into the hardware lockup Windows shows as "Port Reset Failed". If repairs hit the limit, Phosphor pauses them and tells you to power-cycle.
+- The theme list scrolls under the screen preview, so the preview stays in view.
+
+If Device Manager already shows "Unknown USB Device (Port Reset Failed)": shut down, switch the PSU off for 30 seconds, and boot. Also turn off TRCC's startup entry (Task Manager > Startup apps) or uninstall TRCC.
+
 ## Phosphor 1.4.1 (beta)
 
 **Pick your cooler.** The first time you open Phosphor it asks for your brand (Thermalright, NZXT or Corsair) and your screen. You can change it any time under Settings > Your cooler. When a screen is plugged in, Phosphor still uses the size it reports.

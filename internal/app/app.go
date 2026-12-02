@@ -19,7 +19,7 @@ import (
 	"github.com/Expos-AI/phosphor/internal/sensors"
 )
 
-const Version = "1.4.1"
+const Version = "1.4.2"
 
 // Platform is the OS-specific glue the app needs.
 type Platform interface {
@@ -59,6 +59,8 @@ type App struct {
 	ffPath string
 	ffHint string
 	ffAt   time.Time
+
+	blocking string // vendor app holding the screen, if any
 }
 
 func New(dataDir string, link *panel.Link, hub *sensors.Hub, fonts *render.Fonts, plat Platform) (*App, error) {
@@ -76,6 +78,7 @@ func New(dataDir string, link *panel.Link, hub *sensors.Hub, fonts *render.Fonts
 		return nil, err
 	}
 	a.applyLinkOptions(a.cfg.Get())
+	link.SetBlocked(a.blocker)
 	link.OnConnect(func(p panel.Profile) {
 		a.mu.Lock()
 		// Play the boot animation on the first connect, not on every quick
@@ -451,7 +454,50 @@ func parseHM(s string) int {
 }
 
 // Run is the render loop: draw, encode for the connected panel, submit.
+// blocker names the program holding the screen, as last seen by
+// watchConflicts ("" when none).
+func (a *App) blocker() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.blocking
+}
+
+var trccNames = map[string]bool{"trcc.exe": true, "usblcdnew.exe": true, "usblcd.exe": true}
+
+// watchConflicts notices the vendor's own app holding the screen and, for
+// TRCC, closes it (unless the user turned that off).
+func (a *App) watchConflicts(ctx context.Context) {
+	t := time.NewTicker(3 * time.Second)
+	defer t.Stop()
+	for {
+		names := a.Plat.ConflictingProcesses()
+		if len(names) > 0 && a.Config().CloseTRCC {
+			allTRCC := true
+			for _, n := range names {
+				allTRCC = allTRCC && trccNames[strings.ToLower(n)]
+			}
+			if allTRCC {
+				logx.Warn("%s started; closing it so it doesn't fight Phosphor for the screen", strings.Join(names, ", "))
+				if err := a.Plat.CloseConflicting(); err != nil {
+					logx.Warn("could not close TRCC: %v", err)
+				} else {
+					names = nil
+				}
+			}
+		}
+		a.mu.Lock()
+		a.blocking = strings.Join(names, ", ")
+		a.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
 func (a *App) Run(ctx context.Context) {
+	go a.watchConflicts(ctx)
 	defer a.Renderer.Close()
 	defer a.editR.Close()
 	timer := time.NewTimer(0)

@@ -114,7 +114,7 @@ func openSCSI(path string) (*scsiTransport, error) {
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING, 0, 0)
 	if err != nil {
 		if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
-			return nil, fmt.Errorf("Windows denied access to the screen's drive (needs administrator, or TRCC holds it): %w", err)
+			return nil, fmt.Errorf("Windows denied access to the screen's drive; TRCC may hold it (%w): %w", ErrBusy, err)
 		}
 		return nil, fmt.Errorf("open drive: %w", err)
 	}

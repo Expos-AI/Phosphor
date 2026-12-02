@@ -109,6 +109,55 @@ type Options struct {
 	// answering it, which turns a silent "stuck on the logo" into a fault the
 	// watchdog can fix. 0 disables.
 	HealthInterval time.Duration
+	// Blocked names another program that currently holds the screen (TRCC,
+	// NZXT CAM, iCUE), or returns "". While it does, the watchdog waits
+	// instead of restarting or reinstalling a device that isn't broken.
+	Blocked func() string
+}
+
+// ErrBusy marks an open that failed because another program holds the device.
+var ErrBusy = errors.New("device busy")
+
+// repairBudget keeps the watchdog from hammering a device. Repeated
+// restarts and reinstalls in quick succession can push a struggling
+// controller into a full lockup ("Port Reset Failed"), so they are spaced
+// out and capped.
+type repairBudget struct {
+	lastRestart time.Time
+	reinstalls  []time.Time
+	paused      bool
+}
+
+const (
+	minRestartGap   = 30 * time.Second
+	minReinstallGap = 90 * time.Second
+	reinstallWindow = 20 * time.Minute
+	maxReinstalls   = 3
+)
+
+func (b *repairBudget) canRestart(now time.Time) bool {
+	return now.Sub(b.lastRestart) >= minRestartGap
+}
+
+func (b *repairBudget) canReinstall(now time.Time) bool {
+	n := 0
+	for _, t := range b.reinstalls {
+		if now.Sub(t) < reinstallWindow {
+			n++
+		}
+	}
+	last := time.Time{}
+	if len(b.reinstalls) > 0 {
+		last = b.reinstalls[len(b.reinstalls)-1]
+	}
+	return n < maxReinstalls && now.Sub(last) >= minReinstallGap
+}
+
+func (b *repairBudget) noteReinstall(now time.Time) {
+	b.reinstalls = append(b.reinstalls, now)
+	if len(b.reinstalls) > 10 {
+		b.reinstalls = b.reinstalls[len(b.reinstalls)-10:]
+	}
 }
 
 // Link owns one panel: it connects, streams the latest frame, and recovers
@@ -184,6 +233,9 @@ func (l *Link) SetPaused(p bool) {
 
 func (l *Link) SetAllowDeviceReset(v bool) { l.mu.Lock(); l.opts.AllowDeviceReset = v; l.mu.Unlock() }
 
+// SetBlocked sets the "another program holds the screen" check.
+func (l *Link) SetBlocked(f func() string) { l.mu.Lock(); l.opts.Blocked = f; l.mu.Unlock() }
+
 func (l *Link) SetHealthInterval(d time.Duration) {
 	l.mu.Lock()
 	l.opts.HealthInterval = d
@@ -255,7 +307,8 @@ func (l *Link) Run(ctx context.Context) {
 	backoff := time.Second
 	failures := 0
 	var brokenSince time.Time
-	restartsInARow := 0
+	var budget repairBudget
+	blockedNoted := ""
 	for ctx.Err() == nil {
 		if l.isPaused() {
 			l.setState(StatePaused, "")
@@ -307,11 +360,12 @@ func (l *Link) Run(ctx context.Context) {
 			allowReset := l.opts.AllowDeviceReset && ref.repairable()
 			l.mu.Unlock()
 			// give a freshly plugged/booting device a few seconds to settle
-			if allowReset && time.Since(brokenSince) > 4*time.Second {
+			if allowReset && time.Since(brokenSince) > 4*time.Second && budget.canReinstall(time.Now()) {
 				logx.Warn("panel: %s; reinstalling the device", msg)
 				l.mu.Lock()
 				l.status.Recoveries++
 				l.mu.Unlock()
+				budget.noteReinstall(time.Now())
 				if rerr := l.be.Reinstall(ref); rerr != nil {
 					logx.Warn("panel: reinstall failed: %v", rerr)
 				} else {
@@ -342,11 +396,10 @@ func (l *Link) Run(ctx context.Context) {
 			return
 		}
 		if time.Since(started) > 2*time.Minute {
-			restartsInARow = 0
+			backoff = time.Second // it ran fine for a while; start the ladder over
 		}
 		if err == nil { // kicked / paused: reconnect straight away
 			backoff = time.Second
-			restartsInARow = 0
 			continue
 		}
 		l.noteError(err)
@@ -354,47 +407,75 @@ func (l *Link) Run(ctx context.Context) {
 		l.mu.Lock()
 		l.status.Recoveries++
 		allowReset := l.opts.AllowDeviceReset && ref.repairable()
+		blockedFn := l.opts.Blocked
 		l.mu.Unlock()
 		l.setState(StateRecovering, ref.InstanceID)
 
-		// Escalation: a plain reconnect first; if the panel keeps failing,
-		// power-cycle its device node, which clears the controller hangs
-		// that otherwise needed "uninstall device + scan for changes".
+		// Another program holds the screen: repairing the device would only
+		// fight it. Wait for it to go away (the app can close it).
+		blocker := ""
+		if blockedFn != nil {
+			blocker = blockedFn()
+		}
+		if blocker != "" || errors.Is(err, ErrBusy) {
+			if blocker == "" {
+				blocker = "another program"
+			}
+			if blockedNoted != blocker {
+				logx.Warn("panel: %s is using the screen; waiting instead of repairing the device", blocker)
+				blockedNoted = blocker
+			}
+			l.noteError(fmt.Errorf("%s is using the screen", blocker))
+			if !sleepCtx(ctx, 3*time.Second, l.kick) {
+				return
+			}
+			continue
+		}
+		blockedNoted = ""
+
+		// Escalation: plain reconnects first; if the panel keeps failing,
+		// restart its device node, then reinstall it. Both are spaced out
+		// and capped (see repairBudget).
 		var fe *failErr
 		repeated := errors.As(err, &fe) && fe.attempt >= 2
+		now := time.Now()
 		if allowReset && (repeated || backoff >= 4*time.Second) {
-			// First a restart (disable + enable); if that's refused or
-			// didn't help, a full reinstall (uninstall + rescan).
-			var rerr error
-			if restartsInARow < 2 {
+			repaired := false
+			if budget.canRestart(now) {
+				budget.lastRestart = now
 				logx.Warn("panel: restarting device node %s", ref.InstanceID)
-				rerr = l.be.RestartDevice(ref)
-				if rerr != nil {
-					logx.Warn("panel: device restart failed: %v; reinstalling instead", rerr)
+				if rerr := l.be.RestartDevice(ref); rerr != nil {
+					logx.Warn("panel: device restart failed: %v", rerr)
+				} else {
+					repaired = true
 				}
 			}
-			if restartsInARow >= 2 || rerr != nil {
+			if !repaired && budget.canReinstall(now) {
+				budget.noteReinstall(now)
 				logx.Warn("panel: reinstalling device %s", ref.InstanceID)
-				rerr = l.be.Reinstall(ref)
-				if rerr != nil {
+				if rerr := l.be.Reinstall(ref); rerr != nil {
 					logx.Warn("panel: reinstall failed: %v", rerr)
+				} else {
+					repaired = true
 				}
-				restartsInARow = 0
-			} else {
-				restartsInARow++
 			}
-			if rerr == nil {
-				backoff = time.Second
+			if repaired {
+				budget.paused = false
 				if !sleepCtx(ctx, 3*time.Second, nil) {
 					return
 				}
 				continue
 			}
+			if !budget.canReinstall(now) && !budget.paused {
+				budget.paused = true
+				logx.Warn("panel: the screen keeps failing; device repairs paused for a while so they don't make it worse. If Device Manager shows \"Port Reset Failed\", switch the PSU off for 30 seconds.")
+				l.noteError(errors.New("the screen keeps failing; repairs paused. If Device Manager shows \"Port Reset Failed\", switch the PSU off for 30 seconds"))
+			}
 		}
 		if !sleepCtx(ctx, backoff, l.kick) {
 			return
 		}
-		if backoff < 10*time.Second {
+		if backoff < 15*time.Second {
 			backoff *= 2
 		}
 	}

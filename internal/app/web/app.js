@@ -282,7 +282,7 @@ async function refreshLog() {
 $('#openLogs').onclick = () => api('open?what=logs', { method: 'POST' });
 
 // ---------- settings tab ----------
-const SET_FIELDS = ['fps', 'videoFps', 'quality', 'fahrenheit', 'carousel', 'carouselSeconds', 'nightMode', 'nightStart', 'nightEnd', 'nightBrightness', 'allowDeviceReset', 'healthCheck', 'verbose', 'lhmPath', 'ffmpegPath'];
+const SET_FIELDS = ['fps', 'videoFps', 'quality', 'fahrenheit', 'carousel', 'carouselSeconds', 'nightMode', 'nightStart', 'nightEnd', 'nightBrightness', 'allowDeviceReset', 'closeTRCC', 'healthCheck', 'verbose', 'lhmPath', 'ffmpegPath'];
 function fillSettings() {
   if (!S) return setTimeout(fillSettings, 300);
   const c = S.config;
