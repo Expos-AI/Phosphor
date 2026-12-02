@@ -19,7 +19,7 @@ import (
 	"github.com/Expos-AI/phosphor/internal/sensors"
 )
 
-const Version = "1.4.2"
+const Version = "1.4.3"
 
 // Platform is the OS-specific glue the app needs.
 type Platform interface {
@@ -60,8 +60,25 @@ type App struct {
 	ffHint string
 	ffAt   time.Time
 
-	blocking string // vendor app holding the screen, if any
+	blocking  string // vendor app holding the screen, if any
+	lastCrash string // trace from a crash in the previous run ("" = none)
 }
+
+// SetLastCrash records that the previous run crashed.
+func (a *App) SetLastCrash(trace string) {
+	a.mu.Lock()
+	a.lastCrash = trace
+	if a.lastCrash == "" {
+		a.lastCrash = "(no trace was captured)"
+	}
+	a.mu.Unlock()
+}
+
+// LastCrash returns the previous run's crash trace, if any.
+func (a *App) LastCrash() string { a.mu.Lock(); defer a.mu.Unlock(); return a.lastCrash }
+
+// DismissCrash forgets the previous crash.
+func (a *App) DismissCrash() { a.mu.Lock(); a.lastCrash = ""; a.mu.Unlock() }
 
 func New(dataDir string, link *panel.Link, hub *sensors.Hub, fonts *render.Fonts, plat Platform) (*App, error) {
 	a := &App{

@@ -208,6 +208,12 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, a.Plat.Autostart())
+	case path == "crash/dismiss" && r.Method == http.MethodPost:
+		a.DismissCrash()
+		writeJSON(w, true)
+	case path == "support-log" && r.Method == http.MethodGet:
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = io.WriteString(w, supportLog(a, 300))
 	case path == "report" && r.Method == http.MethodPost:
 		u := reportURL(a)
 		logx.Info("user: opening a device report")
@@ -263,6 +269,7 @@ func (s *Server) state(w http.ResponseWriter) {
 		"setup":      setupStatus(a),
 		"dataDir":    a.DataDir,
 		"screen":     screenInfo(a),
+		"crashed":    a.LastCrash() != "",
 		"brands":     panel.Brands,
 		"screens":    panel.ScreenChoices,
 	})
@@ -563,6 +570,27 @@ func reportURL(a *App) string {
 	if st.LastError != "" {
 		notes += "\nLast error: " + st.LastError
 	}
+	// Recent warnings/errors and any crash, trimmed to keep the URL short.
+	var warn []string
+	for _, l := range logx.Tail(400) {
+		if strings.Contains(l, " WARN ") || strings.Contains(l, " ERROR ") {
+			warn = append(warn, l)
+		}
+	}
+	if len(warn) > 25 {
+		warn = warn[len(warn)-25:]
+	}
+	extra := ""
+	if c := a.LastCrash(); c != "" {
+		extra += "\n\nCrash in the previous run:\n```\n" + c + "\n```"
+	}
+	if len(warn) > 0 {
+		extra += "\n\nRecent warnings:\n```\n" + logx.Sanitize(strings.Join(warn, "\n")) + "\n```"
+	}
+	for len(url.QueryEscape(notes+extra)) > 6000 && len(extra) > 200 {
+		extra = extra[:len(extra)*3/4] + "\n```"
+	}
+	notes += extra
 	q := url.Values{}
 	q.Set("template", "device_report.yml")
 	q.Set("title", "Device report: "+strings.TrimSpace(cooler+" "+st.ProfileText))
@@ -571,4 +599,20 @@ func reportURL(a *App) string {
 	q.Set("profile", st.ProfileText)
 	q.Set("notes", notes)
 	return "https://github.com/Expos-AI/phosphor/issues/new?" + q.Encode()
+}
+
+// supportLog is the recent log with the user name removed, plus the last
+// crash, for pasting into a bug report.
+func supportLog(a *App, n int) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Phosphor %s\n", Version)
+	if p, ok := a.ScreenProfile(); ok {
+		fmt.Fprintf(&b, "Screen: %s\n", p)
+	}
+	if c := a.LastCrash(); c != "" {
+		b.WriteString("\nCrash in the previous run:\n" + c + "\n")
+	}
+	b.WriteString("\nRecent log:\n")
+	b.WriteString(logx.Sanitize(strings.Join(logx.Tail(n), "\n")))
+	return b.String()
 }

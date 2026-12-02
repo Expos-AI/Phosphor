@@ -118,10 +118,21 @@ function renderShape() {
   $('#gallery').classList.toggle('round', !!sc.round);
   $('#gallery').style.setProperty('--thumb-ar', String(ar));
 }
+$('#copyLog').onclick = async () => {
+  try {
+    const r = await fetch('/api/support-log', { headers: { 'X-Token': TOKEN } });
+    const text = await r.text();
+    try { await navigator.clipboard.writeText(text); }
+    catch (e) { const ta = document.createElement('textarea'); ta.value = text; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove(); }
+    toast('Log copied (your user name is removed). Paste it wherever you need help.');
+  } catch (err) { fail(err); }
+};
 $('#btnReport').onclick = () => api('report', { method: 'POST' }).then(() => toast('Opened a report on GitHub in your browser')).catch(fail);
 
 function renderBanners() {
   const b = [];
+  if (S.crashed)
+    b.push(['bad', 'Phosphor closed unexpectedly last time. Sending a report (it includes the crash details, with your user name removed) helps get it fixed.', 'Send report', 'crashReport']);
   if (S.conflicts && S.conflicts.length)
     b.push(['bad', `${S.conflicts.join(', ')} is running and has the screen. Close it so Phosphor can use it.`, 'Close it', 'closeConflicts']);
   if (S.panel.state === 'searching' && (Date.now() - new Date(S.panel.since)) > 30000)
@@ -142,6 +153,9 @@ $('#banners').addEventListener('click', async e => {
   const act = e.target.dataset.act;
   if (act === 'closeConflicts') { try { await api('conflicts/close', { method: 'POST' }); toast('Closed. Connecting…'); } catch (err) { fail(err); } }
   if (act === 'goSettings') showTab('settings');
+  if (act === 'crashReport') {
+    try { await api('report', { method: 'POST' }); await api('crash/dismiss', { method: 'POST' }); toast('Opened a report on GitHub in your browser'); } catch (err) { fail(err); }
+  }
   if (act === 'runSetup') { runSetup(); showTab('settings'); }
 });
 

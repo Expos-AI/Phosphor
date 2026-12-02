@@ -33,15 +33,23 @@ func main() {
 	port := flag.Int("port", 8790, "UI port")
 	data := flag.String("data", filepath.Join(os.TempDir(), "phosphor-dev"), "data dir")
 	noPanel := flag.Bool("nopanel", false, "start with no simulated screen plugged in")
+	crashAfter := flag.Duration("crash", 0, "panic after this long (tests crash capture)")
 	chaos := flag.Duration("chaos", 0, "after this long, make the simulated screen fail so the recovery can be watched")
 	flag.Parse()
 	_ = logx.Init(filepath.Join(*data, "logs"), true)
+	crashed, crashTrace := logx.CrashSetup()
 
 	fake := panel.NewFake()
 	fake.Present = !*noPanel
 	link := panel.NewLink(fake, panel.Options{AllowDeviceReset: true})
 	hub := sensors.NewHub(time.Second, sensors.NewFake())
 	a, err := app.New(*data, link, hub, render.NewFonts("/usr/share/fonts/truetype"), &devPlatform{})
+	if err == nil && crashed {
+		a.SetLastCrash(crashTrace)
+	}
+	if *crashAfter > 0 {
+		go func() { time.Sleep(*crashAfter); panic("dev: deliberate crash to test crash capture") }()
+	}
 	if err != nil {
 		panic(err)
 	}

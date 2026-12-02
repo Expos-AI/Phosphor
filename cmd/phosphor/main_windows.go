@@ -52,7 +52,11 @@ func main() {
 	if err := logx.Init(filepath.Join(dataDir, "logs"), false); err != nil {
 		messageBox("Phosphor", "Can't write logs: "+err.Error())
 	}
+	crashed, crashTrace := logx.CrashSetup()
 	logx.Info("Phosphor %s starting (admin=%v, %s)", app.Version, windows.GetCurrentProcessToken().IsElevated(), runtime.Version())
+	if crashed {
+		logx.Warn("Phosphor closed unexpectedly last time; the crash details are in crash.log")
+	}
 	if migrated {
 		logx.Info("carried over settings and themes from FrostPanel")
 	} else {
@@ -86,6 +90,9 @@ func main() {
 	fonts := render.NewFonts(fontDirs...)
 
 	a, err = app.New(dataDir, link, hub, fonts, plat)
+	if err == nil && crashed {
+		a.SetLastCrash(crashTrace)
+	}
 	if err != nil {
 		logx.Error("startup: %v", err)
 		messageBox("Phosphor", "Startup failed: "+err.Error())
@@ -130,6 +137,7 @@ func main() {
 
 	quit := sync.OnceFunc(func() {
 		logx.Info("exiting")
+		logx.CleanExit()
 		cancel()
 		t.Quit()
 	})

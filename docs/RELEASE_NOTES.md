@@ -1,3 +1,13 @@
+## Phosphor 1.4.3 (beta)
+
+Makes problems much easier to report.
+
+- **Crashes are captured.** If Phosphor ever crashes, the details are saved to `crash.log`, and the next time you open it you get a "closed unexpectedly" banner with a Send report button.
+- **Report my cooler includes the log.** The pre-filled GitHub report now carries your recent warnings and any crash details automatically, with your Windows user name removed.
+- **Copy log for support** on the Activity log tab copies a cleaned-up log (no user name) to paste into Reddit, Discord or an issue.
+
+Includes everything from 1.4.2: Phosphor closes TRCC automatically and limits how often it restarts or reinstalls the USB device.
+
 ## Phosphor 1.4.2 (beta)
 
 A reliability fix for Thermalright screens. Recommended for everyone.
