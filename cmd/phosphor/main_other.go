@@ -35,6 +35,10 @@ func main() {
 	noPanel := flag.Bool("nopanel", false, "start with no simulated screen plugged in")
 	crashAfter := flag.Duration("crash", 0, "panic after this long (tests crash capture)")
 	chaos := flag.Duration("chaos", 0, "after this long, make the simulated screen fail so the recovery can be watched")
+	soakFor := flag.Duration("soak", 0, "run headless for this long, printing memory/CPU/GC samples, then exit")
+	soakTheme := flag.String("theme", "", "theme to show (for -soak)")
+	powerEvery := flag.Duration("power", 0, "toggle a simulated monitor off/on this often (with -soak)")
+	noSmooth := flag.Bool("nosmooth", false, "turn off value gliding (with -soak)")
 	flag.Parse()
 	_ = logx.Init(filepath.Join(*data, "logs"), true)
 	crashed, crashTrace := logx.CrashSetup()
@@ -58,9 +62,21 @@ func main() {
 		panic(err)
 	}
 	ctx := context.Background()
+	if *soakTheme != "" || *noSmooth {
+		_, _ = a.UpdateConfig(func(c *app.Config) {
+			if *soakTheme != "" {
+				c.ActiveTheme = *soakTheme
+			}
+			c.SmoothValues = !*noSmooth
+		})
+	}
 	go hub.Run(ctx)
 	go link.Run(ctx)
 	go a.Run(ctx)
+	if *soakFor > 0 {
+		soak(a, link, *soakFor, *powerEvery)
+		return
+	}
 	if *chaos > 0 {
 		go func() {
 			time.Sleep(*chaos)

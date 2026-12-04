@@ -43,6 +43,7 @@ function showTab(name) {
   if (name === 'editor') editorOpen();
   if (name === 'sensors') refreshSensors();
   if (name === 'log') refreshLog();
+  if (name === 'diag') refreshDiag();
 }
 
 // ---------- status polling ----------
@@ -297,8 +298,36 @@ async function refreshLog() {
 }
 $('#openLogs').onclick = () => api('open?what=logs', { method: 'POST' });
 
+// ---------- diagnostics tab ----------
+async function refreshDiag() {
+  if (currentTab !== 'diag') return;
+  try {
+    const d = await api('diagnostics');
+    $('#diagChecks').innerHTML = d.checks.map(c =>
+      `<div class="diag-row"><span class="dot ${c.status === 'ok' ? 'ok' : c.status === 'info' ? '' : c.status}"></span><b>${esc(c.name)}</b><span class="muted">${esc(c.detail)}</span></div>`).join('');
+    const t = d.transport, l = d.loop, p = d.process;
+    const n = (v, digits = 1) => (v ?? 0).toFixed(digits);
+    const rows = [
+      ['Frames sent', t.framesSent.toLocaleString()], ['Write time (avg / 95% / worst)', `${n(t.latencyAvgMs)} / ${n(t.latencyP95Ms)} / ${n(t.latencyMaxMs)} ms`],
+      ['Failed writes', t.writeFailures], ['Frames replaced before sending', t.superseded.toLocaleString()], ['Identical frames skipped', t.duplicates.toLocaleString()],
+      ['Dropped off USB', t.dropOffs], ['Reconnects', t.sessions > 0 ? t.sessions - 1 : 0],
+      ['Render loop', `${l.mode}, target ${l.targetFps || 0} fps`], ['Draw + encode time (avg / worst)', `${n(l.avgMs)} / ${n(l.maxMs)} ms`], ['Frame size', `${n(l.payloadKb)} KB`],
+      ['Memory (working set / Go heap)', `${p.rssMb ? n(p.rssMb) + ' MB' : '?'} / ${n(p.heapMb)} MB`], ['Garbage collections', `${p.gcRuns} (${n(p.gcPerMinute)}/min, longest ${n(p.gcMaxMs, 2)} ms)`],
+      ['Open handles', p.handles || '?'], ['Goroutines', p.goroutines], ['Running for', p.uptime],
+    ];
+    $('#diagNums').innerHTML = rows.map(([k, v]) => `<div class="muted">${esc(k)}</div><div>${esc(v)}</div>`).join('');
+  } catch (e) { fail(e); }
+}
+setInterval(refreshDiag, 3000);
+$('#diagRefresh').onclick = refreshDiag;
+$('#diagExport').onclick = () => {
+  const a = document.createElement('a');
+  a.href = `/api/diagnostics.txt?t=${TOKEN}`; a.download = 'phosphor-diagnostics.txt';
+  document.body.appendChild(a); a.click(); a.remove();
+};
+
 // ---------- settings tab ----------
-const SET_FIELDS = ['fps', 'videoFps', 'quality', 'fahrenheit', 'carousel', 'carouselSeconds', 'nightMode', 'nightStart', 'nightEnd', 'nightBrightness', 'allowDeviceReset', 'closeTRCC', 'healthCheck', 'verbose', 'lhmPath', 'ffmpegPath'];
+const SET_FIELDS = ['fps', 'videoFps', 'quality', 'fahrenheit', 'smoothValues', 'carousel', 'carouselSeconds', 'nightMode', 'nightStart', 'nightEnd', 'nightBrightness', 'allowDeviceReset', 'closeTRCC', 'screenOffWithDisplay', 'healthCheck', 'verbose', 'lhmPath', 'ffmpegPath'];
 function fillSettings() {
   if (!S) return setTimeout(fillSettings, 300);
   const c = S.config;

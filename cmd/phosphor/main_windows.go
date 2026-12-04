@@ -42,7 +42,10 @@ func main() {
 		if b, rerr := os.ReadFile(urlFile); rerr == nil {
 			u := strings.TrimSpace(string(b))
 			if i := strings.Index(u, "/?t="); i > 0 {
-				http.Get(u[:i] + "/api/show?t=" + u[i+4:])
+				c := http.Client{Timeout: 3 * time.Second} // the first instance may be busy or hung
+				if resp, err := c.Get(u[:i] + "/api/show?t=" + u[i+4:]); err == nil {
+					resp.Body.Close()
+				}
 			}
 		}
 		return
@@ -83,9 +86,23 @@ func main() {
 		return a.Config().LHMPath
 	}
 	lhm := sensors.NewLHM(lhmHint)
+	// LHM's "controllers" group opens NZXT and Corsair devices over HID; keep
+	// it away from a screen Phosphor is driving itself.
+	lhm.Controllers = func() bool {
+		if a == nil {
+			return true
+		}
+		vendor := a.Config().Brand
+		if p, _, ok := link.Profile(); ok && p.Vendor != "" {
+			vendor = p.Vendor
+		}
+		return vendor != "NZXT" && vendor != "Corsair"
+	}
 	setup.restart = lhm.Restart
 	setup.pause = lhm.SetPaused
-	hub := sensors.NewHub(time.Second, sensors.NewBuiltin(), lhm)
+	// NVML (NVIDIA's user-mode library) gives GPU readings without admin or
+	// a kernel driver; LHM, listed last, overrides it when it runs.
+	hub := sensors.NewHub(time.Second, sensors.NewBuiltin(), sensors.NewNVML(), lhm)
 	fontDirs := []string{filepath.Join(os.Getenv("WINDIR"), "Fonts"), filepath.Join(os.Getenv("LOCALAPPDATA"), `Microsoft\Windows\Fonts`)}
 	fonts := render.NewFonts(fontDirs...)
 
@@ -116,11 +133,25 @@ func main() {
 	}
 	_ = os.WriteFile(urlFile, []byte(srv.URL), 0o600)
 
-	go hub.Run(ctx)
-	go link.Run(ctx)
-	go a.Run(ctx)
-
 	t := &Tray{Tip: "Phosphor"}
+	// A panic in one of these would kill the process; remove the tray icon
+	// first so no ghost icon is left, then let it crash (the trace goes to
+	// crash.log and the next start offers to report it).
+	safeGo := func(name string, f func()) {
+		go func() {
+			defer func() {
+				if r := recover(); r != nil {
+					logx.Error("%s crashed: %v", name, r)
+					t.RemoveIcon()
+					panic(r)
+				}
+			}()
+			f()
+		}()
+	}
+	safeGo("sensors", func() { hub.Run(ctx) })
+	safeGo("panel link", func() { link.Run(ctx) })
+	safeGo("render loop", func() { a.Run(ctx) })
 	win := &window{url: srv.URL, dataDir: dataDir}
 	var hintOnce sync.Once
 	win.onClosed = func() {
@@ -142,10 +173,28 @@ func main() {
 		t.Quit()
 	})
 	t.OnOpen = win.open
+	t.OnSuspend = func() {
+		logx.Info("system is going to sleep; blanking the screen")
+		a.BlankForSleep(1200 * time.Millisecond)
+	}
 	t.OnResume = func() {
 		logx.Info("system resumed from sleep; reconnecting the panel")
+		a.Resumed()
+		a.SetDisplayOff(false)
 		time.Sleep(2 * time.Second)
 		link.Kick()
+	}
+	t.OnDisplay = func(on bool) { a.SetDisplayOff(!on) }
+	t.OnLock = func(locked bool) {
+		logx.Debug("session %s", map[bool]string{true: "locked", false: "unlocked"}[locked])
+		a.SetLocked(locked)
+	}
+	t.OnDevice = func(path string, removed bool) {
+		if removed {
+			link.DeviceRemoved(path)
+		} else {
+			link.Nudge() // a device arrived: look for the screen now
+		}
 	}
 	t.OnExit = quit
 	t.Items = []trayItem{
@@ -164,6 +213,7 @@ func main() {
 		go win.open()
 	}
 	t.Run()
+	t.RemoveIcon()
 	cancel()
 	win.close()
 	time.Sleep(300 * time.Millisecond) // let the sidecar and decoders exit

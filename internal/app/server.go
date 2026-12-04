@@ -63,8 +63,25 @@ func (s *Server) Serve() error {
 	static := http.FileServer(http.FS(sub))
 	mux.Handle("/", noCache(static))
 	mux.HandleFunc("/api/", s.api)
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{Handler: s.hostCheck(mux), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: time.Minute}
 	return srv.Serve(s.ln)
+}
+
+// hostCheck refuses requests whose Host header isn't this server's own
+// loopback address. A web page can't read the token, but this also shuts
+// out DNS-rebinding tricks against the static files.
+func (s *Server) hostCheck(h http.Handler) http.Handler {
+	port := ""
+	if _, p, err := net.SplitHostPort(s.ln.Addr().String()); err == nil {
+		port = p
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != "127.0.0.1:"+port && r.Host != "localhost:"+port {
+			http.Error(w, "bad host", http.StatusForbidden)
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
 }
 
 func noCache(h http.Handler) http.Handler {
@@ -211,6 +228,12 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 	case path == "crash/dismiss" && r.Method == http.MethodPost:
 		a.DismissCrash()
 		writeJSON(w, true)
+	case path == "diagnostics" && r.Method == http.MethodGet:
+		writeJSON(w, a.Diagnose())
+	case path == "diagnostics.txt" && r.Method == http.MethodGet:
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="phosphor-diagnostics-%s.txt"`, time.Now().Format("20060102-150405")))
+		_, _ = io.WriteString(w, a.DiagnosticsText())
 	case path == "support-log" && r.Method == http.MethodGet:
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		_, _ = io.WriteString(w, supportLog(a, 300))
@@ -410,7 +433,8 @@ var mediaExt = map[string]bool{".png": true, ".jpg": true, ".jpeg": true, ".gif"
 	".mp4": true, ".mov": true, ".webm": true, ".mkv": true, ".avi": true}
 
 func (s *Server) upload(r *http.Request, t *render.Theme) (string, error) {
-	if err := r.ParseMultipartForm(64 << 20); err != nil {
+	r.Body = http.MaxBytesReader(nil, r.Body, maxImportFile+1<<20)
+	if err := r.ParseMultipartForm(8 << 20); err != nil {
 		return "", err
 	}
 	f, hdr, err := r.FormFile("file")
@@ -438,7 +462,9 @@ func (s *Server) upload(r *http.Request, t *render.Theme) (string, error) {
 		return "", err
 	}
 	defer out.Close()
-	if _, err := io.Copy(out, io.LimitReader(f, 512<<20)); err != nil {
+	if _, err := io.Copy(out, io.LimitReader(f, maxImportFile)); err != nil {
+		out.Close()
+		os.Remove(dst)
 		return "", err
 	}
 	logx.Info("media uploaded to %s: %s", t.Name, fname)
@@ -465,8 +491,106 @@ func (s *Server) exportTheme(w http.ResponseWriter, t *render.Theme) {
 	_ = zw.Close()
 }
 
+// Theme zip limits: the zip itself, everything unpacked, and one media file.
+const (
+	maxImportZip   = 256 << 20
+	maxImportTotal = 512 << 20
+	maxImportFile  = 256 << 20
+	maxImportFiles = 64
+)
+
+// safeZipName returns the file name to unpack a zip entry as, or "" to skip
+// it. Only flat names are kept: no folders, no "..", no drive letters or
+// backslash tricks, and no Windows device names (CON, NUL, COM1...).
+func safeZipName(name string) string {
+	n := strings.ReplaceAll(name, `\`, "/")
+	n = strings.TrimPrefix(n, "./")
+	if i := strings.LastIndex(n, "/"); i >= 0 {
+		n = n[i+1:] // themes exported from a folder keep it as a prefix
+	}
+	if n == "" || n == "." || n == ".." || strings.ContainsAny(n, `:<>"|?*`) || strings.ContainsRune(n, 0) {
+		return ""
+	}
+	if strings.TrimRight(n, ". ") != n {
+		return "" // Windows silently drops trailing dots and spaces
+	}
+	stem := strings.ToUpper(strings.TrimSuffix(n, filepath.Ext(n)))
+	if i := strings.IndexByte(stem, '.'); i >= 0 {
+		stem = stem[:i]
+	}
+	switch stem {
+	case "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$":
+		return ""
+	}
+	if len(stem) == 4 && (strings.HasPrefix(stem, "COM") || strings.HasPrefix(stem, "LPT")) && stem[3] >= '0' && stem[3] <= '9' {
+		return ""
+	}
+	if badName.MatchString(n) {
+		return ""
+	}
+	return n
+}
+
+// readThemeZip unpacks the theme.json and media files of a theme zip into
+// memory, enforcing the size limits (a zip bomb stops at the limit instead
+// of filling RAM).
+func readThemeZip(ra io.ReaderAt, size int64) (map[string][]byte, error) {
+	if size > maxImportZip {
+		return nil, fmt.Errorf("theme zip is larger than %d MB", maxImportZip>>20)
+	}
+	zr, err := zip.NewReader(ra, size)
+	if err != nil {
+		return nil, fmt.Errorf("not a theme zip: %w", err)
+	}
+	files := map[string][]byte{}
+	total := int64(0)
+	for _, zf := range zr.File {
+		if zf.FileInfo().IsDir() {
+			continue
+		}
+		base := safeZipName(zf.Name)
+		if base == "" || !(base == "theme.json" || mediaExt[strings.ToLower(filepath.Ext(base))]) {
+			continue
+		}
+		if _, dup := files[base]; dup {
+			continue
+		}
+		if len(files) >= maxImportFiles {
+			return nil, fmt.Errorf("theme zip has more than %d files", maxImportFiles)
+		}
+		limit := int64(maxImportFile)
+		if base == "theme.json" {
+			limit = render.MaxThemeJSON
+		}
+		rc, err := zf.Open()
+		if err != nil {
+			return nil, err
+		}
+		b, err := io.ReadAll(io.LimitReader(rc, limit+1))
+		rc.Close()
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(b)) > limit {
+			return nil, fmt.Errorf("%s in the theme zip is larger than %d MB", base, limit>>20)
+		}
+		total += int64(len(b))
+		if total > maxImportTotal {
+			return nil, fmt.Errorf("theme zip unpacks to more than %d MB", maxImportTotal>>20)
+		}
+		files[base] = b
+	}
+	if _, ok := files["theme.json"]; !ok {
+		return nil, fmt.Errorf("zip has no theme.json")
+	}
+	return files, nil
+}
+
 func (s *Server) importTheme(r *http.Request) (string, error) {
-	if err := r.ParseMultipartForm(256 << 20); err != nil {
+	r.Body = http.MaxBytesReader(nil, r.Body, maxImportZip+1<<20)
+	// Small memory limit: the upload spills to a temp file (removed by
+	// net/http when the request ends) instead of sitting in RAM.
+	if err := r.ParseMultipartForm(8 << 20); err != nil {
 		return "", err
 	}
 	f, hdr, err := r.FormFile("file")
@@ -474,40 +598,13 @@ func (s *Server) importTheme(r *http.Request) (string, error) {
 		return "", err
 	}
 	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, 256<<20))
+	files, err := readThemeZip(f, hdr.Size)
 	if err != nil {
 		return "", err
-	}
-	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
-	if err != nil {
-		return "", fmt.Errorf("not a theme zip: %w", err)
 	}
 	var theme render.Theme
-	files := map[string][]byte{}
-	for _, zf := range zr.File {
-		base := filepath.Base(zf.Name)
-		if zf.FileInfo().IsDir() || base != zf.Name && !strings.HasSuffix(zf.Name, "/"+base) {
-			continue
-		}
-		if base == "theme.json" || mediaExt[strings.ToLower(filepath.Ext(base))] {
-			rc, err := zf.Open()
-			if err != nil {
-				return "", err
-			}
-			b, err := io.ReadAll(io.LimitReader(rc, 512<<20))
-			rc.Close()
-			if err != nil {
-				return "", err
-			}
-			files[base] = b
-		}
-	}
-	tj, ok := files["theme.json"]
-	if !ok {
-		return "", fmt.Errorf("zip has no theme.json")
-	}
-	if err := json.Unmarshal(tj, &theme); err != nil {
-		return "", err
+	if err := json.Unmarshal(files["theme.json"], &theme); err != nil {
+		return "", fmt.Errorf("theme.json: %w", err)
 	}
 	name := theme.Name
 	if name == "" {
