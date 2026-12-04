@@ -149,13 +149,13 @@ func (r *Renderer) Splash(w, h int, p float64, version string) *image.RGBA {
 	if p < 0.2 {
 		k := p / 0.2
 		band := math.Max(2, float64(h)*0.5*math.Pow(k, 3))
-		pt := newPainter(dst)
+		pt := newPainter(nil, dst)
 		pt.begin()
 		pt.roundRect(0, float64(h)/2-band/2, float64(w), band, 0)
 		a := uint8(255 * (1 - 0.85*k))
 		pt.fill(color.NRGBA{235, 255, 245, a})
-		withGlow(dst, image.Rect(0, h/2-4, w, h/2+4), 12*s, func(layer *image.RGBA) {
-			lp := newPainter(layer)
+		withGlow(nil, dst, image.Rect(0, h/2-4, w, h/2+4), 12*s, func(layer *image.RGBA) {
+			lp := newPainter(nil, layer)
 			lp.begin()
 			lp.roundRect(float64(w)*0.5*k*0.6, float64(h)/2-1.5, float64(w)*(1-0.6*k), 3, 1.5)
 			lp.fill(color.NRGBA{255, 255, 255, uint8(255 * (1 - k))})
@@ -168,12 +168,12 @@ func (r *Renderer) Splash(w, h int, p float64, version string) *image.RGBA {
 	d := 300 * s
 	if ring > 0 {
 		box := image.Rect(int(cx-d/2-40), int(cy-d/2-40), int(cx+d/2+40), int(cy+d/2+40))
-		withGlow(dst, box, 11*s, func(layer *image.RGBA) {
-			pt := newPainter(layer)
+		withGlow(nil, dst, box, 11*s, func(layer *image.RGBA) {
+			pt := newPainter(nil, layer)
 			// main phosphor arc (300°, like the icon)
 			pt.begin()
 			pt.arcBand(cx, cy, d/2-12*s, 20*s, rot+30, rot+30+300*ring)
-			pt.fillSrc(conicGrad(layer.Bounds(), cx, cy, rot+30, 300, stops, 0, false))
+			pt.fillSrc(conicGrad(nil, layer.Bounds(), cx, cy, rot+30, 300, stops, 0, false))
 			// counter-rotating tick ring
 			pt.begin()
 			n := 60
@@ -213,7 +213,7 @@ func (r *Renderer) Splash(w, h int, p float64, version string) *image.RGBA {
 		g := geom{x: cx, y: cy + d/2 + 50*s, s: s}
 		c := Context{Now: now}
 		x, y, bw, bh := r.measure(wd, g, c)
-		withGlow(dst, rectOf(x, y, bw, bh), 6*s, func(layer *image.RGBA) { r.drawText(layer, wd, g, wd.Text, c) })
+		withGlow(nil, dst, rectOf(x, y, bw, bh), 6*s, func(layer *image.RGBA) { r.drawText(layer, wd, g, wd.Text, c) })
 		sub := &Widget{Kind: "text", Text: "COOLER DISPLAY  //  v" + version, Font: "Share Tech Mono", Size: 16, Align: "center",
 			Color: "#c9a98a", Opacity: math.Max(0.01, text)}
 		r.drawText(dst, sub, geom{x: cx, y: cy + d/2 + 88*s, s: s}, sub.Text, c)

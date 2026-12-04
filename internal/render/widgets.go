@@ -13,15 +13,31 @@ import (
 
 // Render draws theme t onto a fresh w x h canvas.
 func (r *Renderer) Render(t *Theme, w, h int, c Context) *image.RGBA {
+	dst := image.NewRGBA(image.Rect(0, 0, w, h))
+	r.RenderTo(dst, t, c)
+	return dst
+}
+
+// RenderTo draws theme t onto dst (its bounds set the size), overwriting it.
+// The panel's render loop uses it with a buffer it keeps, so steady-state
+// drawing doesn't allocate a new canvas every frame.
+func (r *Renderer) RenderTo(dst *image.RGBA, t *Theme, c Context) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if c.Now.IsZero() {
 		c.Now = time.Now()
 	}
-	dst := image.NewRGBA(image.Rect(0, 0, w, h))
+	w, h := dst.Rect.Dx(), dst.Rect.Dy()
+	if t.Name != r.arenaTheme || w != r.arenaW || h != r.arenaH {
+		r.ar.trim() // layers sized for the previous theme or canvas
+		r.arenaTheme, r.arenaW, r.arenaH = t.Name, w, h
+	}
+	r.ar.reset()
 	r.lastErr = ""
 	r.busy = false
-	c.Value = r.smoothed(t.Name, c.Now, c.Value)
+	if !c.NoSmooth {
+		c.Value = r.smoothed(t.Name, c.Now, c.Value)
+	}
 	r.background(dst, t, c)
 
 	lay := newLayout(t, w, h, c)
@@ -29,7 +45,11 @@ func (r *Renderer) Render(t *Theme, w, h int, c Context) *image.RGBA {
 		lay.k = lay.circleScale(r, t, c)
 	}
 	s := lay.s
-	usedHist := map[string]bool{}
+	if r.usedHist == nil {
+		r.usedHist = map[string]bool{}
+	}
+	usedHist := r.usedHist
+	clear(usedHist)
 	for i := range t.Widgets {
 		wd := &t.Widgets[i]
 		if wd.Hidden {
@@ -42,7 +62,7 @@ func (r *Renderer) Render(t *Theme, w, h int, c Context) *image.RGBA {
 		if wd.Glow > 0 {
 			x, y, bw, bh := r.measure(wd, g, c)
 			box := image.Rect(int(x)-2, int(y)-2, int(x+bw)+3, int(y+bh)+3)
-			withGlow(dst, box, wd.Glow*s, func(layer *image.RGBA) { r.drawWidget(layer, t, wd, g, c) })
+			withGlow(&r.ar, dst, box, wd.Glow*s, func(layer *image.RGBA) { r.drawWidget(layer, t, wd, g, c) })
 			continue
 		}
 		r.drawWidget(dst, t, wd, g, c)
@@ -52,7 +72,6 @@ func (r *Renderer) Render(t *Theme, w, h int, c Context) *image.RGBA {
 			delete(r.hist, k)
 		}
 	}
-	return dst
 }
 
 func (r *Renderer) widgetText(wd *Widget, c Context) string {
@@ -77,7 +96,7 @@ func (r *Renderer) drawWidget(dst *image.RGBA, t *Theme, wd *Widget, g geom, c C
 	if area.Empty() {
 		area = dst.Bounds()
 	}
-	p := newPainter(dst.SubImage(area).(*image.RGBA))
+	p := newPainter(&r.ar, dst.SubImage(area).(*image.RGBA))
 	switch wd.Kind {
 	case "text", "sensor", "clock":
 		r.drawText(dst, wd, g, r.widgetText(wd, c), c)
@@ -106,13 +125,13 @@ func (r *Renderer) drawWidget(dst *image.RGBA, t *Theme, wd *Widget, g geom, c C
 		if bands == 0 {
 			bands = 7
 		}
-		sunLayer(dst, g.x, g.y, g.w, stops, bands, phase(c.Now, wd.Spin))
+		sunLayer(&r.ar, dst, g.x, g.y, g.w, stops, bands, phase(c.Now, wd.Spin))
 	case "grid":
 		lines := wd.Count
 		if lines == 0 {
 			lines = 12
 		}
-		gridLayer(dst, rectOf(g.x, g.y, g.w, g.h), withOpacity(ParseColor(wd.Color, color.NRGBA{255, 60, 200, 255}), wd.Opacity),
+		gridLayer(&r.ar, dst, rectOf(g.x, g.y, g.w, g.h), withOpacity(ParseColor(wd.Color, color.NRGBA{255, 60, 200, 255}), wd.Opacity),
 			lines, wd.Thickness*g.s, phase(c.Now, wd.Spin))
 	case "scanlines":
 		rect := dst.Bounds()
@@ -140,7 +159,7 @@ func (r *Renderer) gradSrc(wd *Widget, rect image.Rectangle, angle float64, c Co
 	if len(stops) < 2 || rect.Empty() {
 		return nil
 	}
-	img := linearGrad(rect, stops, angle, phase(c.Now, wd.Spin), wd.Spin != 0)
+	img := linearGrad(&r.ar, rect, stops, angle, phase(c.Now, wd.Spin), wd.Spin != 0)
 	if wd.Opacity > 0 && wd.Opacity < 1 {
 		k := uint32(wd.Opacity * 256)
 		for i := range img.Pix {
@@ -193,7 +212,7 @@ func (r *Renderer) drawText(dst *image.RGBA, wd *Widget, g geom, text string, c 
 		if gs := r.gradSrc(wd, rect, 0, c); gs != nil {
 			// font.Drawer samples Src from its origin, so render the glyphs
 			// as a mask and paint the gradient through it.
-			mask := image.NewAlpha(rect)
+			mask := r.ar.alpha(rect)
 			d := font.Drawer{Dst: mask, Src: image.Opaque, Face: face, Dot: fixed.Point26_6{X: x, Y: base}}
 			d.DrawString(text)
 			draw.DrawMask(dst, rect, gs, rect.Min, mask, rect.Min, draw.Over)
@@ -330,7 +349,7 @@ func (r *Renderer) drawRing(p *painter, wd *Widget, g geom, c Context) {
 			stops[i] = withOpacity(stops[i], wd.Opacity)
 		}
 		box := rectOf(g.x-d/2, g.y-d/2, d, d).Intersect(p.dst.Bounds())
-		src = conicGrad(box, g.x, g.y, start, wd.Sweep, stops, phase(c.Now, wd.Spin), wd.Spin != 0 || wd.Rotate != 0)
+		src = conicGrad(&r.ar, box, g.x, g.y, start, wd.Sweep, stops, phase(c.Now, wd.Spin), wd.Spin != 0 || wd.Rotate != 0)
 	}
 	fillWith := func() {
 		if src != nil {
@@ -417,7 +436,7 @@ func (r *Renderer) drawGraph(p *painter, wd *Widget, g geom, c Context) {
 	p.begin()
 	p.polygon(poly)
 	if src != nil {
-		faded := image.NewRGBA(src.Bounds())
+		faded := r.ar.rgba(src.Bounds())
 		draw.DrawMask(faded, faded.Bounds(), src, src.Bounds().Min, image.NewUniform(color.Alpha{77}), image.Point{}, draw.Src)
 		p.fillSrc(faded)
 	} else {

@@ -23,13 +23,45 @@ import (
 	"github.com/Expos-AI/phosphor/internal/logx"
 )
 
+// Media limits. A crafted image can declare huge dimensions in a few bytes
+// and make the decoder allocate gigabytes; themes are shareable, so every
+// image is checked before decoding.
+const (
+	maxImageSide   = 8192
+	maxImagePixels = 40 << 20  // 40 megapixels
+	maxGIFFile     = 64 << 20  // bytes
+	gifBudget      = 192 << 20 // decoded frames kept in memory
+)
+
+// checkImageSize reads only the header and rewinds f.
+func checkImageSize(f *os.File) error {
+	cfg, _, err := image.DecodeConfig(f)
+	if _, serr := f.Seek(0, io.SeekStart); serr != nil {
+		return serr
+	}
+	if err != nil {
+		return err
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > maxImageSide || cfg.Height > maxImageSide || cfg.Width*cfg.Height > maxImagePixels {
+		return fmt.Errorf("image is %dx%d; the limit is %dx%d", cfg.Width, cfg.Height, maxImageSide, maxImageSide)
+	}
+	return nil
+}
+
 // fitInto scales src into a w x h canvas using cover / contain / stretch.
 func fitInto(src image.Image, w, h int, fit string) *image.RGBA {
 	dst := image.NewRGBA(image.Rect(0, 0, w, h))
+	fitOnto(dst, src, fit, draw.CatmullRom)
+	return dst
+}
+
+// fitOnto scales src onto all of dst.
+func fitOnto(dst *image.RGBA, src image.Image, fit string, scaler draw.Scaler) {
+	w, h := dst.Rect.Dx(), dst.Rect.Dy()
 	sb := src.Bounds()
 	sw, sh := float64(sb.Dx()), float64(sb.Dy())
 	if sw == 0 || sh == 0 {
-		return dst
+		return
 	}
 	var r image.Rectangle
 	switch fit {
@@ -44,8 +76,7 @@ func fitInto(src image.Image, w, h int, fit string) *image.RGBA {
 		dw, dh := int(sw*k+0.5), int(sh*k+0.5)
 		r = image.Rect((w-dw)/2, (h-dh)/2, (w-dw)/2+dw, (h-dh)/2+dh)
 	}
-	draw.CatmullRom.Scale(dst, r, src, sb, draw.Src, nil)
-	return dst
+	scaler.Scale(dst, r, src, sb, draw.Src, nil)
 }
 
 // imageCache holds decoded + scaled stills.
@@ -71,6 +102,9 @@ func (c *imageCache) get(path string, w, h int, fit string) (*image.RGBA, error)
 		return nil, err
 	}
 	defer f.Close()
+	if err := checkImageSize(f); err != nil {
+		return nil, err
+	}
 	src, _, err := image.Decode(f)
 	if err != nil {
 		return nil, err
@@ -98,6 +132,12 @@ func loadGIF(path string, w, h int, fit string) (*gifAnim, error) {
 		return nil, err
 	}
 	defer f.Close()
+	if st, err := f.Stat(); err == nil && st.Size() > maxGIFFile {
+		return nil, fmt.Errorf("GIF is %d MB; the limit is %d MB", st.Size()>>20, maxGIFFile>>20)
+	}
+	if err := checkImageSize(f); err != nil {
+		return nil, err
+	}
 	g, err := gif.DecodeAll(f)
 	if err != nil {
 		return nil, err
@@ -109,6 +149,14 @@ func loadGIF(path string, w, h int, fit string) (*gifAnim, error) {
 	}
 	canvas := image.NewRGBA(image.Rect(0, 0, cw, ch))
 	a := &gifAnim{}
+	// Decoded frames are kept at screen size. Keep them within a memory
+	// budget by keeping every step-th frame (the animation keeps its speed;
+	// it just gets choppier) instead of cutting it short.
+	step := 1
+	if per := w * h * 4; per > 0 && len(g.Image)*per > gifBudget {
+		step = (len(g.Image)*per + gifBudget - 1) / gifBudget
+	}
+	var pending time.Duration
 	for i, fr := range g.Image {
 		var prev *image.RGBA
 		disposal := byte(0)
@@ -120,21 +168,27 @@ func loadGIF(path string, w, h int, fit string) (*gifAnim, error) {
 			copy(prev.Pix, canvas.Pix)
 		}
 		stddraw.Draw(canvas, fr.Bounds(), fr, fr.Bounds().Min, stddraw.Over)
-		a.frames = append(a.frames, fitInto(canvas, w, h, fit))
 		d := 100 * time.Millisecond
 		if i < len(g.Delay) && g.Delay[i] > 1 {
 			d = time.Duration(g.Delay[i]) * 10 * time.Millisecond
 		}
-		a.delays = append(a.delays, d)
-		a.total += d
+		pending += d
+		if i%step == 0 {
+			a.frames = append(a.frames, fitInto(canvas, w, h, fit))
+			a.delays = append(a.delays, pending)
+			a.total += pending
+			pending = 0
+		} else if len(a.delays) > 0 {
+			// fold the skipped frame's time into the frame being shown
+			a.delays[len(a.delays)-1] += pending
+			a.total += pending
+			pending = 0
+		}
 		switch disposal {
 		case gif.DisposalBackground:
 			stddraw.Draw(canvas, fr.Bounds(), image.Transparent, image.Point{}, stddraw.Src)
 		case gif.DisposalPrevious:
 			copy(canvas.Pix, prev.Pix)
-		}
-		if len(a.frames) > 600 { // keep memory bounded for huge GIFs
-			break
 		}
 	}
 	return a, nil
@@ -224,14 +278,21 @@ func (v *videoStream) loop(ctx context.Context, ffmpeg, path string, w, h int, f
 			v.setErr(fmt.Errorf("ffmpeg: %w", err))
 			return
 		}
-		size := w * h * 4
+		// Two buffers: ffmpeg fills back, then it is swapped with the
+		// published frame. latestInto copies under the lock, so neither
+		// buffer is ever read while being written, and nothing is
+		// allocated per frame.
+		back := image.NewRGBA(image.Rect(0, 0, w, h))
 		for {
-			img := image.NewRGBA(image.Rect(0, 0, w, h))
-			if _, err := io.ReadFull(out, img.Pix[:size]); err != nil {
+			if _, err := io.ReadFull(out, back.Pix); err != nil {
 				break
 			}
 			v.mu.Lock()
-			v.frame, v.err = img, nil
+			if v.frame == nil {
+				v.frame = image.NewRGBA(back.Rect)
+			}
+			v.frame, back = back, v.frame
+			v.err = nil
 			v.mu.Unlock()
 		}
 		_ = cmd.Wait()
@@ -250,16 +311,27 @@ func (v *videoStream) loop(ctx context.Context, ffmpeg, path string, w, h int, f
 
 func (v *videoStream) setErr(err error) { v.mu.Lock(); v.err = err; v.mu.Unlock() }
 
-func (v *videoStream) latest() (*image.RGBA, error) {
+// latestInto copies the newest decoded frame into dst (reallocated if the
+// size differs) and returns it, or nil if no frame has arrived yet.
+func (v *videoStream) latestInto(dst *image.RGBA) (*image.RGBA, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	return v.frame, v.err
+	if v.frame == nil {
+		return nil, v.err
+	}
+	if dst == nil || dst.Rect != v.frame.Rect {
+		dst = image.NewRGBA(v.frame.Rect)
+	}
+	copy(dst.Pix, v.frame.Pix)
+	return dst, v.err
 }
 
 func (v *videoStream) stop() { v.cancel() }
 
-// ScreenCapture grabs a desktop region; set by the Windows build.
-var ScreenCapture func(r Rect) (image.Image, error)
+// ScreenCapture grabs a desktop region into dst (reused when the size
+// matches, so mirroring a 4K screen doesn't allocate 33 MB per frame); set
+// by the Windows build.
+var ScreenCapture func(r Rect, dst *image.RGBA) (*image.RGBA, error)
 
 // placeholder draws a dark tile with a message (missing media etc.).
 func placeholder(w, h int) *image.RGBA {

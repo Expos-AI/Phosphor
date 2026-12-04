@@ -110,7 +110,11 @@ func (t *Theme) Animated() bool {
 
 // Load reads theme.json from dir.
 func Load(dir string) (*Theme, error) {
-	b, err := os.ReadFile(filepath.Join(dir, "theme.json"))
+	p := filepath.Join(dir, "theme.json")
+	if st, err := os.Stat(p); err == nil && st.Size() > MaxThemeJSON {
+		return nil, fmt.Errorf("%s: theme.json is too large (%d KB)", dir, st.Size()>>10)
+	}
+	b, err := os.ReadFile(p)
 	if err != nil {
 		return nil, err
 	}
@@ -143,12 +147,34 @@ func (t *Theme) Save() error {
 }
 
 // Normalize fills defaults so a hand-edited theme still renders.
+// Limits for themes, which can come from anyone (theme zips). They are far
+// above anything a real theme uses; they stop a crafted file from making the
+// renderer allocate gigabytes or spin on millions of widgets.
+const (
+	MaxThemeJSON   = 4 << 20
+	maxThemeSide   = 2048
+	maxWidgets     = 256
+	maxWidgetValue = 4096 // size, glow, thickness, radius, width, height
+	maxCount       = 2000 // grid lines, sun bands, warp stars, graph history
+)
+
+func clampF(v *float64, lo, hi float64) {
+	if *v != *v { // NaN
+		*v = 0
+	}
+	*v = max(lo, min(hi, *v))
+}
+
 func (t *Theme) Normalize() {
 	if t.Width <= 0 {
 		t.Width = 480
 	}
 	if t.Height <= 0 {
 		t.Height = 480
+	}
+	t.Width, t.Height = min(t.Width, maxThemeSide), min(t.Height, maxThemeSide)
+	if len(t.Widgets) > maxWidgets {
+		t.Widgets = t.Widgets[:maxWidgets]
 	}
 	if t.Background.Kind == "" {
 		t.Background.Kind = "color"
@@ -206,6 +232,15 @@ func (t *Theme) Normalize() {
 		if w.Kind == "graph" && w.History == 0 {
 			w.History = 60
 		}
+		for _, f := range []*float64{&w.Size, &w.Glow, &w.Thickness, &w.Radius} {
+			clampF(f, 0, maxWidgetValue)
+		}
+		clampF(&w.W, -maxWidgetValue, maxWidgetValue)
+		clampF(&w.H, -maxWidgetValue, maxWidgetValue)
+		clampF(&w.X, -maxWidgetValue, maxWidgetValue)
+		clampF(&w.Y, -maxWidgetValue, maxWidgetValue)
+		w.Count = max(0, min(w.Count, maxCount))
+		w.History = max(0, min(w.History, maxCount))
 	}
 }
 

@@ -11,6 +11,8 @@ import (
 	"sync"
 	"time"
 
+	xdraw "golang.org/x/image/draw"
+
 	"github.com/Expos-AI/phosphor/internal/sensors"
 )
 
@@ -29,6 +31,10 @@ type Context struct {
 	// Clock is "24h" (default), "12h" or "12h-ampm"; it overrides the hour
 	// format of every clock widget.
 	Clock string
+	// NoSmooth shows new sensor values straight away instead of gliding to
+	// them. Gliding keeps the frame rate up for about a second after every
+	// change; without it a sensor theme is redrawn about once a second.
+	NoSmooth bool
 }
 
 // Renderer draws themes. It caches decoded media between frames.
@@ -47,6 +53,12 @@ type Renderer struct {
 
 	anim map[string]*animState // per theme+widget motion state
 	busy bool                  // last frame had motion still settling
+
+	ar               arena // per-frame scratch layers
+	arenaTheme       string
+	arenaW, arenaH   int
+	usedHist         map[string]bool
+	videoBuf, scrBuf *image.RGBA // reused video / screen-capture frames
 }
 
 func NewRenderer(f *Fonts) *Renderer {
@@ -68,8 +80,9 @@ func (r *Renderer) Close() {
 	defer r.mu.Unlock()
 	if r.video != nil {
 		r.video.stop()
-		r.video = nil
+		r.video, r.videoKey, r.videoBuf = nil, "", nil
 	}
+	r.scrBuf = nil
 }
 
 type geom struct{ x, y, w, h, s float64 }
@@ -139,7 +152,10 @@ func (r *Renderer) background(dst *image.RGBA, t *Theme, c Context) {
 			r.video, r.videoKey = startVideo(c.FFmpeg, path, w, h, b.Fit, fps), key
 		}
 		var err error
-		img, err = r.video.latest()
+		img, err = r.video.latestInto(r.videoBuf)
+		if img != nil {
+			r.videoBuf = img
+		}
 		if err != nil {
 			r.setErr(err.Error())
 		}
@@ -148,16 +164,21 @@ func (r *Renderer) background(dst *image.RGBA, t *Theme, c Context) {
 			r.setErr("screen mirroring is only available on Windows")
 			return
 		}
-		src, err := ScreenCapture(b.Screen)
+		src, err := ScreenCapture(b.Screen, r.scrBuf)
 		if err != nil {
 			r.setErr("screen capture: " + err.Error())
 			return
 		}
-		img = fitInto(src, w, h, b.Fit)
+		r.scrBuf = src
+		img = r.ar.rgba(image.Rect(0, 0, w, h))
+		fitOnto(img, src, b.Fit, xdraw.ApproxBiLinear) // cheap enough to run on a 4K desktop every frame
 	}
 	if b.Kind != "video" && r.video != nil {
 		r.video.stop()
-		r.video, r.videoKey = nil, ""
+		r.video, r.videoKey, r.videoBuf = nil, "", nil
+	}
+	if b.Kind != "screen" {
+		r.scrBuf = nil
 	}
 	if img == nil {
 		return

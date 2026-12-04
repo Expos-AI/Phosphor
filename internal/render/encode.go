@@ -8,17 +8,32 @@ import (
 
 // Rotate turns img clockwise by 0/90/180/270 degrees (exact, no resampling).
 func Rotate(img *image.RGBA, deg int) *image.RGBA {
-	deg = ((deg % 360) + 360) % 360
-	if deg == 0 {
+	if ((deg%360)+360)%360 == 0 {
 		return img
 	}
+	return RotateInto(nil, img, deg)
+}
+
+// RotateInto writes img turned clockwise by deg into dst, reusing dst when
+// it has the right size (allocating otherwise), and returns it. At 0 degrees
+// it is a copy.
+func RotateInto(dst, img *image.RGBA, deg int) *image.RGBA {
+	deg = ((deg % 360) + 360) % 360
 	b := img.Bounds()
 	w, h := b.Dx(), b.Dy()
-	var out *image.RGBA
-	if deg == 180 {
-		out = image.NewRGBA(image.Rect(0, 0, w, h))
-	} else {
-		out = image.NewRGBA(image.Rect(0, 0, h, w))
+	ow, oh := w, h
+	if deg == 90 || deg == 270 {
+		ow, oh = h, w
+	}
+	out := dst
+	if out == nil || out.Rect != image.Rect(0, 0, ow, oh) {
+		out = image.NewRGBA(image.Rect(0, 0, ow, oh))
+	}
+	if deg == 0 {
+		for y := 0; y < h; y++ {
+			copy(out.Pix[y*out.Stride:y*out.Stride+w*4], img.Pix[y*img.Stride:y*img.Stride+w*4])
+		}
+		return out
 	}
 	for y := 0; y < h; y++ {
 		src := img.Pix[y*img.Stride : y*img.Stride+w*4]
@@ -50,12 +65,18 @@ func Brightness(img *image.RGBA, percent int) {
 // EncodeJPEG encodes at quality, stepping down until it fits maxBytes.
 func EncodeJPEG(img image.Image, quality, maxBytes int) ([]byte, error) {
 	var buf bytes.Buffer
+	return EncodeJPEGInto(&buf, img, quality, maxBytes)
+}
+
+// EncodeJPEGInto is EncodeJPEG writing into a reusable buffer. The result
+// aliases buf and is valid until buf is next used.
+func EncodeJPEGInto(buf *bytes.Buffer, img image.Image, quality, maxBytes int) ([]byte, error) {
 	for _, q := range []int{quality, 80, 70, 55, 40, 25} {
 		if q > quality {
 			continue
 		}
 		buf.Reset()
-		if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: q}); err != nil {
+		if err := jpeg.Encode(buf, img, &jpeg.Options{Quality: q}); err != nil {
 			return nil, err
 		}
 		if maxBytes <= 0 || buf.Len() <= maxBytes {
@@ -67,8 +88,16 @@ func EncodeJPEG(img image.Image, quality, maxBytes int) ([]byte, error) {
 
 // EncodeRGB565 packs pixels as 16-bit RGB565.
 func EncodeRGB565(img *image.RGBA, bigEndian bool) []byte {
+	return EncodeRGB565Into(nil, img, bigEndian)
+}
+
+// EncodeRGB565Into appends to dst[:0], reusing its capacity.
+func EncodeRGB565Into(dst []byte, img *image.RGBA, bigEndian bool) []byte {
 	b := img.Bounds()
-	out := make([]byte, 0, b.Dx()*b.Dy()*2)
+	out := dst[:0]
+	if cap(out) < b.Dx()*b.Dy()*2 {
+		out = make([]byte, 0, b.Dx()*b.Dy()*2)
+	}
 	for y := 0; y < b.Dy(); y++ {
 		row := img.Pix[y*img.Stride:]
 		for x := 0; x < b.Dx(); x++ {
@@ -85,9 +114,17 @@ func EncodeRGB565(img *image.RGBA, bigEndian bool) []byte {
 }
 
 // EncodeRGBX packs pixels as R,G,B,0 (NZXT Kraken image buckets).
-func EncodeRGBX(img *image.RGBA) []byte {
+func EncodeRGBX(img *image.RGBA) []byte { return EncodeRGBXInto(nil, img) }
+
+// EncodeRGBXInto reuses dst's capacity.
+func EncodeRGBXInto(dst []byte, img *image.RGBA) []byte {
 	b := img.Bounds()
-	out := make([]byte, b.Dx()*b.Dy()*4)
+	n := b.Dx() * b.Dy() * 4
+	out := dst[:0]
+	if cap(out) < n {
+		out = make([]byte, n)
+	}
+	out = out[:n]
 	i := 0
 	for y := 0; y < b.Dy(); y++ {
 		row := img.Pix[y*img.Stride:]
@@ -119,10 +156,16 @@ func q565Delta(a, b uint8, bits uint) int {
 }
 
 // EncodeQ565 compresses an image to Q565.
-func EncodeQ565(img *image.RGBA) []byte {
+func EncodeQ565(img *image.RGBA) []byte { return EncodeQ565Into(nil, img) }
+
+// EncodeQ565Into appends to dst[:0], reusing its capacity.
+func EncodeQ565Into(dst []byte, img *image.RGBA) []byte {
 	b := img.Bounds()
 	w, h := b.Dx(), b.Dy()
-	out := make([]byte, 0, 8+w*h)
+	out := dst[:0]
+	if cap(out) < 8+w*h {
+		out = make([]byte, 0, 8+w*h)
+	}
 	out = append(out, 'q', '5', '6', '5', byte(w), byte(w>>8), byte(h), byte(h>>8))
 	var arr [64]uint16
 	var prev uint16

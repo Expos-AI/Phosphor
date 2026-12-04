@@ -44,11 +44,13 @@ type painter struct {
 	dst    *image.RGBA
 	r      *vector.Rasterizer
 	ox, oy float64
+	ar     *arena
 }
 
-func newPainter(dst *image.RGBA) *painter {
+// newPainter takes its rasterizer and masks from ar (nil = allocate).
+func newPainter(ar *arena, dst *image.RGBA) *painter {
 	b := dst.Bounds()
-	return &painter{dst: dst, r: vector.NewRasterizer(b.Dx(), b.Dy()), ox: float64(b.Min.X), oy: float64(b.Min.Y)}
+	return &painter{dst: dst, r: ar.rasterizer(b.Dx(), b.Dy()), ox: float64(b.Min.X), oy: float64(b.Min.Y), ar: ar}
 }
 
 // fillSrc fills the current path with an image sampled at canvas coordinates
@@ -56,7 +58,7 @@ func newPainter(dst *image.RGBA) *painter {
 // path and the source is composited through it.
 func (p *painter) fillSrc(src *image.RGBA) {
 	b := p.dst.Bounds()
-	mask := image.NewAlpha(b)
+	mask := p.ar.alpha(b)
 	p.r.Draw(mask, b, image.Opaque, image.Point{})
 	compositeMasked(p.dst, src, mask, b.Intersect(src.Bounds()))
 }
@@ -120,12 +122,16 @@ func (p *painter) polygon(pts [][2]float64) {
 }
 
 func arcPoints(cx, cy, r, a0, a1 float64) [][2]float64 {
+	return appendArc(nil, cx, cy, r, a0, a1)
+}
+
+// appendArc appends the arc's points to pts.
+func appendArc(pts [][2]float64, cx, cy, r, a0, a1 float64) [][2]float64 {
 	// angles in degrees, 0 = 12 o'clock, clockwise
 	n := int(math.Ceil(math.Abs(a1-a0)/3)) + 1
 	if n < 2 {
 		n = 2
 	}
-	pts := make([][2]float64, 0, n)
 	for i := 0; i < n; i++ {
 		a := (a0 + (a1-a0)*float64(i)/float64(n-1)) * math.Pi / 180
 		pts = append(pts, [2]float64{cx + r*math.Sin(a), cy - r*math.Cos(a)})
@@ -133,8 +139,24 @@ func arcPoints(cx, cy, r, a0, a1 float64) [][2]float64 {
 	return pts
 }
 
+// scratch returns an empty point slice to build one polygon in.
+func (p *painter) scratch() [][2]float64 {
+	if p.ar == nil {
+		return nil
+	}
+	return p.ar.pts[:0]
+}
+
+func (p *painter) keep(pts [][2]float64) {
+	if p.ar != nil {
+		p.ar.pts = pts[:0]
+	}
+}
+
 func (p *painter) circle(cx, cy, r float64) {
-	p.polygon(arcPoints(cx, cy, r, 0, 360))
+	pts := appendArc(p.scratch(), cx, cy, r, 0, 360)
+	p.polygon(pts)
+	p.keep(pts)
 }
 
 // arcBand adds a thick arc with round caps.
@@ -145,9 +167,10 @@ func (p *painter) arc(cx, cy, r, thick, a0, a1 float64, caps bool) {
 	if math.Abs(a1-a0) < 0.01 {
 		return
 	}
-	outer := arcPoints(cx, cy, r+thick/2, a0, a1)
-	inner := arcPoints(cx, cy, r-thick/2, a1, a0)
-	p.polygon(append(outer, inner...))
+	pts := appendArc(p.scratch(), cx, cy, r+thick/2, a0, a1)
+	pts = appendArc(pts, cx, cy, r-thick/2, a1, a0)
+	p.polygon(pts)
+	p.keep(pts)
 	if !caps {
 		return
 	}
