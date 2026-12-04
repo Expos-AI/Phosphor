@@ -27,6 +27,7 @@ var (
 	procSetPipePolicy = modWinUSB.NewProc("WinUsb_SetPipePolicy")
 	procResetPipe     = modWinUSB.NewProc("WinUsb_ResetPipe")
 	procAbortPipe     = modWinUSB.NewProc("WinUsb_AbortPipe")
+	procSetPowerPol   = modWinUSB.NewProc("WinUsb_SetPowerPolicy")
 
 	modCfgMgr          = windows.NewLazySystemDLL("cfgmgr32.dll")
 	procLocateDevNode  = modCfgMgr.NewProc("CM_Locate_DevNodeW")
@@ -272,6 +273,15 @@ func openPath(path string) (*winusbTransport, error) {
 	if r == 0 {
 		windows.CloseHandle(h)
 		return nil, fmt.Errorf("WinUsb_Initialize: %w", e)
+	}
+	// Never let WinUSB selectively suspend the screen while Phosphor has it
+	// open: a suspended panel has to be woken before every frame, and some
+	// controllers don't come back cleanly. (Only matters when the driver's
+	// INF enables idle suspend; harmless otherwise.)
+	const autoSuspend = 0x81
+	off := byte(0)
+	if r, _, e := procSetPowerPol.Call(wh, autoSuspend, 1, uintptr(unsafe.Pointer(&off))); r == 0 {
+		logx.Debug("winusb: could not turn off selective suspend: %v", e)
 	}
 	logx.Debug("winusb: opened %s", path)
 	return &winusbTransport{file: h, usb: wh, timeouts: map[byte]uint32{}}, nil

@@ -259,3 +259,121 @@ func TestDropOffWaitsInsteadOfRepairing(t *testing.T) {
 		t.Fatalf("restarted/reinstalled a screen that came back on its own: %d restarts, %d reinstalls", r, ri)
 	}
 }
+
+func TestSubmitCopiesAndSkipsDuplicates(t *testing.T) {
+	f := NewFake()
+	l := NewLink(f, Options{Keepalive: time.Hour}) // no keepalive noise
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go l.Run(ctx)
+	waitFor(t, "connect", 2*time.Second, func() bool { _, _, ok := l.Profile(); return ok })
+	_, gen, _ := l.Profile()
+
+	buf := []byte("frame-AAAA")
+	l.Submit(buf, gen)
+	copy(buf, "frame-BBBB") // the caller reuses its buffer right away
+	waitFor(t, "first frame", time.Second, func() bool { _, n := f.Snapshot(); return n >= 1 })
+	if p, _ := f.Snapshot(); string(p) != "frame-AAAA" {
+		t.Fatalf("panel got %q; Submit must copy the payload", p)
+	}
+	_, n0 := f.Snapshot()
+	l.Submit([]byte("frame-AAAA"), gen) // identical: not pushed early
+	time.Sleep(100 * time.Millisecond)
+	if _, n1 := f.Snapshot(); n1 != n0 {
+		t.Fatalf("identical frame was pushed again (%d -> %d writes)", n0, n1)
+	}
+	if s := l.Stats(); s.Duplicates != 1 || s.FramesSent < 1 || s.LatencyMaxMs < 0 {
+		t.Fatalf("stats %+v", s)
+	}
+	l.Submit([]byte("frame-CCCC"), gen)
+	waitFor(t, "new frame", time.Second, func() bool { p, _ := f.Snapshot(); return string(p) == "frame-CCCC" })
+}
+
+func TestNudgeEndsSearchWaitEarly(t *testing.T) {
+	f := NewFake()
+	f.Present = false
+	l := NewLink(f, Options{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go l.Run(ctx)
+	time.Sleep(200 * time.Millisecond) // now inside the 2 s "not found" wait
+	f.mu.Lock()
+	f.Present = true
+	f.mu.Unlock()
+	start := time.Now()
+	l.Nudge() // what a USB arrival notification does
+	waitFor(t, "connect after nudge", time.Second, func() bool { _, _, ok := l.Profile(); return ok })
+	if d := time.Since(start); d > 900*time.Millisecond {
+		t.Fatalf("connected %v after the nudge; the wait wasn't cut short", d)
+	}
+}
+
+func TestDeviceRemovedEndsMatchingSession(t *testing.T) {
+	f := NewFake()
+	l := NewLink(f, Options{Keepalive: time.Hour})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go l.Run(ctx)
+	waitFor(t, "connect", 2*time.Second, func() bool { _, _, ok := l.Profile(); return ok })
+	_, gen, _ := l.Profile()
+
+	l.DeviceRemoved(`\\?\USB#VID_1234&PID_0001#OTHER#{a5dcbf10-6530-11d2-901f-00c04fb951ed}`)
+	time.Sleep(100 * time.Millisecond)
+	if _, g, ok := l.Profile(); !ok || g != gen {
+		t.Fatal("an unrelated device removal dropped the session")
+	}
+	l.DeviceRemoved(`\\?\usb#vid_87ad&pid_70db#fake0001#{a5dcbf10-6530-11d2-901f-00c04fb951ed}`)
+	waitFor(t, "session restarted", 2*time.Second, func() bool { _, g, _ := l.Profile(); return g != gen })
+}
+
+func TestInstanceFromInterface(t *testing.T) {
+	for in, want := range map[string]string{
+		`\\?\USB#VID_87AD&PID_70DB#123#{a5dcbf10-6530-11d2-901f-00c04fb951ed}`: `USB\VID_87AD&PID_70DB\123`,
+		`\\?\usb#vid_0416&pid_5302#6&abc&0&2#{guid}`:                           `USB\VID_0416&PID_5302\6&ABC&0&2`,
+		``: ``,
+	} {
+		if got := instanceFromInterface(in); got != want {
+			t.Errorf("%q -> %q, want %q", in, got, want)
+		}
+	}
+}
+
+// busyBackend refuses every open the way Windows does when another program
+// holds the device.
+type busyBackend struct {
+	*Fake
+	opens []time.Time
+}
+
+func (b *busyBackend) Open(DeviceRef) (Transport, error) {
+	b.mu.Lock()
+	b.opens = append(b.opens, time.Now())
+	b.mu.Unlock()
+	return nil, ErrBusy
+}
+
+func TestBusyBacksOffExponentially(t *testing.T) {
+	if testing.Short() {
+		t.Skip("takes 10 s")
+	}
+	b := &busyBackend{Fake: NewFake()}
+	l := NewLink(b, Options{AllowDeviceReset: true})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go l.Run(ctx)
+	time.Sleep(10 * time.Second)
+	b.mu.Lock()
+	n, restarts, reinstalls := len(b.opens), b.Restarts, b.Reinstalls
+	b.mu.Unlock()
+	// Waits of 3 s, 6 s, 12 s...: opens at about 0, 3 and 9 seconds. A fixed
+	// 3 s wait would have made 4.
+	if n > 3 {
+		t.Fatalf("%d open attempts in 10 s; busy waits aren't backing off", n)
+	}
+	if restarts+reinstalls != 0 {
+		t.Fatal("repaired a device another program holds")
+	}
+	if s := l.Stats(); s.BusyWaits < 2 {
+		t.Fatalf("busy waits %d", s.BusyWaits)
+	}
+}

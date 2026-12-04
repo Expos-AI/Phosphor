@@ -1,9 +1,12 @@
 package panel
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -99,6 +102,20 @@ type Status struct {
 	Uptime      string    `json:"uptime"`
 }
 
+// Stats are the transport numbers shown under Diagnostics.
+type Stats struct {
+	Sessions      int     `json:"sessions"`      // successful handshakes since start
+	FramesSent    uint64  `json:"framesSent"`    // writes that reached the screen
+	WriteFailures int     `json:"writeFailures"` // writes that failed or timed out
+	Superseded    uint64  `json:"superseded"`    // frames replaced by a newer one before they were sent
+	Duplicates    uint64  `json:"duplicates"`    // frames identical to the previous one (not re-sent early)
+	LatencyAvgMs  float64 `json:"latencyAvgMs"`  // over the last 256 writes
+	LatencyP95Ms  float64 `json:"latencyP95Ms"`
+	LatencyMaxMs  float64 `json:"latencyMaxMs"`
+	BusyWaits     int     `json:"busyWaits"` // times another program held the screen
+	DropOffs      int     `json:"dropOffs"`  // times the screen fell off USB by itself
+}
+
 // Options tune the watchdog.
 type Options struct {
 	Keepalive        time.Duration // resend the last frame at least this often
@@ -113,6 +130,10 @@ type Options struct {
 	// NZXT CAM, iCUE), or returns "". While it does, the watchdog waits
 	// instead of restarting or reinstalling a device that isn't broken.
 	Blocked func() string
+	// Suspects names running programs that might hold the screen (RGB
+	// suites such as SignalRGB or OpenRGB). Only used to word the message
+	// when Windows refuses access.
+	Suspects func() string
 }
 
 // ErrBusy marks an open that failed because another program holds the device.
@@ -172,18 +193,42 @@ type Link struct {
 	be   Backend
 	opts Options
 
-	mu       sync.Mutex
-	status   Status
-	profile  *Profile
-	gen      uint64 // bumps on every (re)connect so stale frames are dropped
-	payload  []byte
+	mu      sync.Mutex
+	status  Status
+	stats   Stats
+	profile *Profile
+	gen     uint64 // bumps on every (re)connect so stale frames are dropped
+	// The render loop's payload is copied into next (Submit), and the I/O
+	// goroutine copies next into cur before writing. Both buffers are reused,
+	// so streaming doesn't allocate, and the render side may reuse its own
+	// buffer as soon as Submit returns.
+	next     []byte
+	cur      []byte
+	hasNext  bool
+	dirty    bool // next holds a frame the I/O goroutine hasn't picked up
 	payGen   uint64
 	newFrame chan struct{}
 	paused   bool
-	kick     chan struct{}
+	kick     chan struct{} // drop the session and reconnect
+	nudge    chan struct{} // cut a wait short (device arrived); never ends a session
+	curDev   string        // instance id of the open session's device
 	onConn   func(Profile)
-	fpsWin   []time.Time
-	bytesWin []int
+	win      ring // write times and sizes, for FPS/KBps
+	lat      [256]time.Duration
+	latN     int
+}
+
+// ring keeps the last 256 writes without allocating.
+type ring struct {
+	at   [256]time.Time
+	size [256]int
+	n    int
+}
+
+func (r *ring) add(t time.Time, sz int) {
+	i := r.n % len(r.at)
+	r.at[i], r.size[i] = t, sz
+	r.n++
 }
 
 func NewLink(be Backend, opts Options) *Link {
@@ -197,6 +242,7 @@ func NewLink(be Backend, opts Options) *Link {
 		be: be, opts: opts,
 		newFrame: make(chan struct{}, 1),
 		kick:     make(chan struct{}, 1),
+		nudge:    make(chan struct{}, 1),
 		status:   Status{State: StateSearching, Since: time.Now()},
 	}
 }
@@ -215,19 +261,94 @@ func (l *Link) Profile() (Profile, uint64, bool) {
 	return *l.profile, l.gen, true
 }
 
-// Submit hands the link an encoded payload built for connection gen.
+// Submit hands the link an encoded payload built for connection gen. The
+// payload is copied, so the caller may reuse its buffer straight away. A
+// payload identical to the previous one is not pushed early; the keepalive
+// still repeats it at the driver's rate.
 func (l *Link) Submit(payload []byte, gen uint64) {
 	l.mu.Lock()
 	if gen != l.gen {
 		l.mu.Unlock()
 		return
 	}
-	l.payload, l.payGen = payload, gen
+	if l.hasNext && l.payGen == gen && bytes.Equal(l.next, payload) {
+		l.stats.Duplicates++
+		l.mu.Unlock()
+		return
+	}
+	if l.dirty {
+		l.stats.Superseded++
+	}
+	l.next = append(l.next[:0], payload...)
+	l.hasNext, l.dirty, l.payGen = true, true, gen
 	l.mu.Unlock()
 	select {
 	case l.newFrame <- struct{}{}:
 	default:
 	}
+}
+
+// Nudge cuts the watchdog's current wait short (a USB device arrived, or
+// another program may have let go of the screen). A healthy session is left
+// alone.
+func (l *Link) Nudge() {
+	select {
+	case l.nudge <- struct{}{}:
+	default:
+	}
+}
+
+// DeviceRemoved tells the link Windows reported a USB device removal. If it
+// is the screen being streamed to, the session ends now instead of at the
+// next failed write.
+func (l *Link) DeviceRemoved(ifacePath string) {
+	id := instanceFromInterface(ifacePath)
+	l.mu.Lock()
+	cur := l.curDev
+	l.mu.Unlock()
+	if id != "" && cur != "" && strings.EqualFold(id, cur) {
+		logx.Info("panel: Windows reports the screen was removed")
+		l.Kick()
+		return
+	}
+	l.Nudge()
+}
+
+// instanceFromInterface turns a device interface path
+// (\\?\USB#VID_87AD&PID_70DB#SERIAL#{guid}) into its instance id
+// (USB\VID_87AD&PID_70DB\SERIAL).
+func instanceFromInterface(p string) string {
+	p = strings.TrimPrefix(strings.TrimPrefix(p, `\\?\`), `\\.\`)
+	if i := strings.Index(p, "#{"); i >= 0 {
+		p = p[:i]
+	}
+	if p == "" {
+		return ""
+	}
+	return strings.ToUpper(strings.ReplaceAll(p, "#", `\`))
+}
+
+// Stats returns the transport counters.
+func (l *Link) Stats() Stats {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	s := l.stats
+	n := min(l.latN, len(l.lat))
+	if n == 0 {
+		return s
+	}
+	d := make([]time.Duration, n)
+	copy(d, l.lat[:n])
+	sort.Slice(d, func(i, j int) bool { return d[i] < d[j] })
+	var sum time.Duration
+	for _, v := range d {
+		sum += v
+	}
+	ms := func(v time.Duration) float64 { return float64(v.Microseconds()) / 1000 }
+	s.LatencyAvgMs = ms(sum / time.Duration(n))
+	s.LatencyP95Ms = ms(d[min(n-1, n*95/100)])
+	s.LatencyMaxMs = ms(d[n-1])
+	return s
 }
 
 func (l *Link) SetPaused(p bool) {
@@ -241,6 +362,9 @@ func (l *Link) SetAllowDeviceReset(v bool) { l.mu.Lock(); l.opts.AllowDeviceRese
 
 // SetBlocked sets the "another program holds the screen" check.
 func (l *Link) SetBlocked(f func() string) { l.mu.Lock(); l.opts.Blocked = f; l.mu.Unlock() }
+
+// SetSuspects sets the "which running programs might hold it" hint.
+func (l *Link) SetSuspects(f func() string) { l.mu.Lock(); l.opts.Suspects = f; l.mu.Unlock() }
 
 func (l *Link) SetHealthInterval(d time.Duration) {
 	l.mu.Lock()
@@ -274,10 +398,10 @@ func (l *Link) Status() Status {
 	now := time.Now()
 	cut := now.Add(-2 * time.Second)
 	n, b := 0, 0
-	for i, t := range l.fpsWin {
-		if t.After(cut) {
+	for i := range min(l.win.n, len(l.win.at)) {
+		if l.win.at[i].After(cut) {
 			n++
-			b += l.bytesWin[i]
+			b += l.win.size[i]
 		}
 	}
 	s.FPS = float64(n) / 2
@@ -316,6 +440,7 @@ func (l *Link) Run(ctx context.Context) {
 	var budget repairBudget
 	blockedNoted := ""
 	goneInARow := 0
+	busyWait := 3 * time.Second
 	for ctx.Err() == nil {
 		if l.isPaused() {
 			l.setState(StatePaused, "")
@@ -337,7 +462,7 @@ func (l *Link) Run(ctx context.Context) {
 				logx.Info("panel: not found for a while, asking Windows to rescan USB")
 				_ = l.be.Rescan()
 			}
-			if !sleepCtx(ctx, 2*time.Second, l.kick) {
+			if !l.wait(ctx, 2*time.Second) {
 				return
 			}
 			continue
@@ -406,6 +531,9 @@ func (l *Link) Run(ctx context.Context) {
 			backoff = time.Second // it ran fine for a while; start the ladder over
 			goneInARow = 0
 		}
+		if time.Since(started) > 30*time.Second {
+			busyWait = 3 * time.Second
+		}
 		if err == nil { // kicked / paused: reconnect straight away
 			backoff = time.Second
 			continue
@@ -416,6 +544,7 @@ func (l *Link) Run(ctx context.Context) {
 		l.status.Recoveries++
 		allowReset := l.opts.AllowDeviceReset && ref.repairable()
 		blockedFn := l.opts.Blocked
+		suspectsFn := l.opts.Suspects
 		l.mu.Unlock()
 		l.setState(StateRecovering, ref.InstanceID)
 
@@ -426,6 +555,11 @@ func (l *Link) Run(ctx context.Context) {
 			blocker = blockedFn()
 		}
 		if blocker != "" || errors.Is(err, ErrBusy) {
+			if blocker == "" && suspectsFn != nil {
+				if s := suspectsFn(); s != "" {
+					blocker = "another program (maybe " + s + ")"
+				}
+			}
 			if blocker == "" {
 				blocker = "another program"
 			}
@@ -434,18 +568,27 @@ func (l *Link) Run(ctx context.Context) {
 				blockedNoted = blocker
 			}
 			l.noteError(fmt.Errorf("%s is using the screen", blocker))
-			if !sleepCtx(ctx, 3*time.Second, l.kick) {
+			l.mu.Lock()
+			l.stats.BusyWaits++
+			l.mu.Unlock()
+			// Back off exponentially (3s up to 30s) so a program that keeps
+			// the device open isn't polled every few seconds forever.
+			if !l.wait(ctx, busyWait) {
 				return
 			}
+			busyWait = min(busyWait*2, 30*time.Second)
 			continue
 		}
 		blockedNoted = ""
 
 		if errors.Is(err, ErrGone) {
 			goneInARow++
+			l.mu.Lock()
+			l.stats.DropOffs++
+			l.mu.Unlock()
 			if goneInARow <= 4 {
 				logx.Info("panel: the screen dropped off USB by itself; waiting for it to come back")
-				if !sleepCtx(ctx, 4*time.Second, l.kick) {
+				if !l.wait(ctx, 4*time.Second) {
 					return
 				}
 				continue
@@ -545,12 +688,16 @@ func (l *Link) session(ctx context.Context, ref DeviceRef) error {
 	l.gen++
 	gen := l.gen
 	l.profile = &prof
-	l.payload = nil
+	l.next, l.cur = l.next[:0], l.cur[:0]
+	l.hasNext, l.dirty = false, false
+	l.curDev = ref.InstanceID
+	l.stats.Sessions++
 	cb := l.onConn
 	l.mu.Unlock()
 	defer func() {
 		l.mu.Lock()
 		l.profile = nil
+		l.curDev = ""
 		l.gen++
 		l.mu.Unlock()
 	}()
@@ -592,14 +739,21 @@ func (l *Link) session(ctx context.Context, ref DeviceRef) error {
 		case <-keep.C:
 		}
 		l.mu.Lock()
-		payload := l.payload
-		ok := l.payGen == gen
+		ok := l.hasNext && l.payGen == gen
+		if ok && l.dirty {
+			l.cur = append(l.cur[:0], l.next...)
+			l.dirty = false
+		}
+		payload := l.cur
 		l.mu.Unlock()
-		if !ok || payload == nil {
+		if !ok || len(payload) == 0 {
 			continue
 		}
 		if err := l.writeFrame(t, drv, prof, payload); err != nil {
 			writeFails++
+			l.mu.Lock()
+			l.stats.WriteFailures++
+			l.mu.Unlock()
 			logx.Warn("panel: write failed (%d in a row): %v", writeFails, err)
 			if errors.Is(err, ErrGone) {
 				// The screen dropped off USB on its own; retrying the stale
@@ -618,20 +772,34 @@ func (l *Link) session(ctx context.Context, ref DeviceRef) error {
 }
 
 func (l *Link) writeFrame(t Transport, drv Driver, p Profile, payload []byte) error {
+	start := time.Now()
 	if err := drv.WriteFrame(t, p, payload, l.opts.WriteTimeout); err != nil {
 		return err
 	}
 	now := time.Now()
 	l.mu.Lock()
 	l.status.FramesSent++
-	l.fpsWin = append(l.fpsWin, now)
-	l.bytesWin = append(l.bytesWin, len(payload))
-	if len(l.fpsWin) > 256 {
-		l.fpsWin = l.fpsWin[128:]
-		l.bytesWin = l.bytesWin[128:]
-	}
+	l.stats.FramesSent++
+	l.win.add(now, len(payload))
+	l.lat[l.latN%len(l.lat)] = now.Sub(start)
+	l.latN++
 	l.mu.Unlock()
 	return nil
+}
+
+// wait sleeps for d, returning early on a kick or a nudge. It reports false
+// when ctx is done.
+func (l *Link) wait(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+	case <-l.kick:
+	case <-l.nudge:
+	}
+	return true
 }
 
 func sleepCtx(ctx context.Context, d time.Duration, wake <-chan struct{}) bool {
