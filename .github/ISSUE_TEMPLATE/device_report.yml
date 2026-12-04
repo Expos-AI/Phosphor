@@ -35,3 +35,9 @@ body:
     id: notes
     attributes:
       label: Notes / photo of the screen
+  - type: textarea
+    id: diag
+    attributes:
+      label: Diagnostics report (optional)
+      description: Diagnostics tab → Export report. Your Windows user name is removed.
+      render: text

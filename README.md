@@ -10,10 +10,11 @@
 
 **Phosphor runs the screen on your AIO cooler without the brand's own app.** Thermalright, NZXT Kraken or Corsair iCUE LCD: one small, free program shows your temps with themes that actually look good, and then gets out of your way.
 
-- **Light, no BS.** One 11 MB .exe. No installer, no account, no telemetry, no ads, no updater running in the background. It sits in the tray, and the only time it goes online is the one-time sensor download, when you click it.
+- **Light, no BS.** One 11 MB .exe that used about 25 MB of RAM in testing. No installer, no account, no telemetry, no ads, no updater running in the background. It sits in the tray, and the only time it goes online is the one-time sensor download, when you click it.
 - **Three big brands, one app.** Thermalright (all five of its screen types), NZXT Kraken (Z53/Z63/Z73, 2023, Elite, 2024) and Corsair iCUE LCD. Pick your cooler the first time you open it.
 - **Fits your screen.** Square, round or a long bar: every theme adapts, so nothing gets cut off by a round Kraken or stretched across a Trofeo Vision.
 - **Never stuck on the logo.** If your Thermalright screen drops back to the logo, Phosphor repairs the connection itself. No more Device Manager. [How it works](#the-thermalright-stuck-screen-fix)
+- **Sleeps when your PC does.** The cooler screen goes black when your monitors turn off or the PC sleeps (Modern Standby too) and comes straight back when you wake it.
 - **Looks incredible.** 21 animated themes, smooth gauges, glitch transitions and a drag-and-drop theme editor.
 
 <sub>Not affiliated with Thermalright, NZXT or Corsair. Beta: tested on my own Thermalright FW360 Ultra; the other coolers follow protocols documented by other open-source projects and are untested so far. [Tell me how yours goes](../../issues/new?template=device_report.yml).</sub>
@@ -31,6 +32,8 @@
 
 Thermalright screens fall back to the logo 2 to 3 seconds after they stop getting frames, and TRCC often can't get them back. Phosphor keeps feeding the screen, watches every frame, and works its way up the list above until it's back. Each step is logged on the Activity page, so you can see exactly what happened.
 
+It's careful about it, too. Repairs are spaced out and capped so a struggling controller doesn't get hammered. If TRCC, SignalRGB or another program is holding the screen, Phosphor waits for it instead of "repairing" a device that isn't broken. If the screen drops off USB by itself, Phosphor waits for it to come back. And it hears about USB devices arriving, so after a replug or a wake the screen is back in a second or two.
+
 ## Why I made this
 
 My FW360 Ultra screen kept dropping back to the logo and TRCC would lose it, sometimes for days. I got sick of the Device Manager routine, so I wrote an app that does it for me and doesn't fall over. Then I made it look good, and then I made it work with NZXT and Corsair too, because plenty of people don't want CAM or iCUE running just for a screen.
@@ -45,7 +48,7 @@ My FW360 Ultra screen kept dropping back to the logo and TRCC would lose it, som
 
 Smooth gauges, warning values that pulse, glitch/fade/slide/wipe transitions, a boot animation, a theme carousel, night dimming, and a Vivid setting that makes the panel look brighter.
 
-**Every reading cooler screens show.** CPU temp, usage, clock and power. GPU temp, hotspot, usage, clocks, VRAM, power and fan. RAM, disk temps and activity, network up/down, CPU fan, AIO pump, case fans, motherboard and coolant temps. One click sets up the sensors.
+**Every reading cooler screens show.** CPU temp, usage, clock and power. GPU temp, hotspot, usage, clocks, VRAM, power and fan. RAM, disk temps and activity, network up/down, CPU fan, AIO pump, case fans, motherboard and coolant temps. One click sets up the sensors. NVIDIA GPU readings work straight away, even before that.
 
 **Make your own.** A drag-and-drop editor with a live preview: gauges, graphs, clocks, text, images, GIF or video backgrounds, even a mirrored piece of your desktop. 8 fonts included, or use any you have installed. Share themes as .zip files.
 
@@ -57,11 +60,11 @@ Smooth gauges, warning values that pulse, glitch/fade/slide/wipe transitions, a 
 2. Grab `Phosphor-windows-x64.zip` from [Releases](https://github.com/Expos-AI/phosphor/releases/latest) and unzip it.
 3. Run `Phosphor.exe`. It needs admin to repair the USB device and read CPU temps (same as TRCC). It isn't code signed, so SmartScreen will probably complain: More info > Run anyway. Releases are built by GitHub Actions from this repo and have SHA-256 checksums.
 4. Click **Set up automatically** in the yellow banner. That downloads LibreHardwareMonitor from NuGet and the PawnIO driver from GitHub. This is the only time the app goes online.
-5. Turn on Settings > Start with Windows.
+5. Turn on Settings > Start with Windows. It starts Phosphor with admin rights at sign-in, without a UAC prompt every time.
 
 Closing the window leaves it in the tray. Use Exit in the tray menu to quit.
 
-Coming from FrostPanel (the old name)? Just run Phosphor.exe and your settings come over.
+Updating: close Phosphor and run the new exe. Settings and themes carry over (from FrostPanel, the old name, too).
 
 <img src="docs/media/app-display.png" alt="Display page">
 
@@ -85,24 +88,30 @@ Coming from FrostPanel (the old name)? Just run Phosphor.exe and your settings c
 To find your USB ID: Device Manager > find the screen (USBDISPLAY for most Thermalright, or under Human Interface Devices / Disk drives) > Properties > Details > Hardware Ids.
 
 Notes:
-- Close the brand's own app first (TRCC, NZXT CAM or iCUE). Phosphor offers to close it if it sees it running.
+- Close the brand's own app first (TRCC, NZXT CAM or iCUE). Phosphor closes TRCC for you (Settings > Reliability) and warns you about the others.
+- RGB suites like SignalRGB and OpenRGB can grab a cooler screen too. If yours won't connect, exclude the cooler in that program or close it; the Diagnostics tab tells you if one is running.
 - Thermalright HID screens work with the normal Windows driver. If you swapped it to WinUSB with Zadig for another tool, that works too.
 - The automatic USB repair (restarting/reinstalling the device) only runs on Thermalright screens. Other brands just reconnect.
 - Lian Li, ASUS, MSI, DeepCool and other brands aren't supported yet because their protocols haven't been documented anywhere I could find.
 
 ## Troubleshooting
 
-Phosphor is built for these: *Thermalright LCD stuck on logo*, *TRCC not detecting the device*, *USBDISPLAY keeps disconnecting*, *Device Manager error on USBDISPLAY after a cold boot*, *screen goes black after sleep*.
+Phosphor is built for these: *Thermalright LCD stuck on logo*, *TRCC not detecting the device*, *USBDISPLAY keeps disconnecting*, *Device Manager error on USBDISPLAY after a cold boot*, *cooler screen frozen after sleep*.
 
-
+- **Start with the Diagnostics tab.** It checks for the usual causes in one place: TRCC/CAM/iCUE or RGB software holding the screen, the screen dropping off USB, slow or failing frame writes, USB selective suspend, missing admin rights, the PawnIO driver, and an old WinRing0 driver installed by some other program.
 - The Display page shows what state it's in (looking for panel, connecting, streaming, recovering), the last error and how many times it recovered.
-- **Unknown USB Device (Port Reset Failed) / Code 43**: the screen's controller is locked up and no software can fix that. Shut down, flip the PSU off for 30 seconds, boot back up. If it keeps happening, reseat the cooler's USB 2.0 header cable.
+- **Unknown USB Device (Port Reset Failed) / Code 43**: the screen's controller is locked up and no software can fix that. Shut down, flip the PSU off for 30 seconds, boot back up. If it keeps happening, reseat the cooler's USB 2.0 header cable or try another header.
+- **Screen keeps dropping out:** try a rear motherboard USB 2.0 header instead of a hub or front-panel splitter, and turn off USB selective suspend in your power plan (Diagnostics shows whether it's on).
+- **Screen goes black when the monitors turn off:** that's on purpose. Turn it off under Settings > Reliability if you want the theme to keep running.
+- **CPU temperature missing:** run with admin rights (Start with Windows does this) and click Set up automatically. GPU readings on NVIDIA work without either.
 - Image upside down or sideways: change Orientation on the Display page.
-- Opening an issue: attach `%APPDATA%\Phosphor\logs\phosphor.log`. It has your Windows username in some paths, so edit that out if you care.
+- Opening an issue: click **Export report** on the Diagnostics tab (or **Copy log for support** on the Activity log tab) and attach or paste it. Both remove your Windows user name. **Report my cooler** in the app opens a pre-filled issue.
 
 ## Privacy
 
-No telemetry. Nothing goes online except the sensor download when you click it (nuget.org and github.com only). The UI runs on 127.0.0.1 with a random token. Phosphor doesn't install any drivers itself; the panel uses Windows' built-in WinUSB driver, and PawnIO has its own installer you click through. Settings and themes are in `%APPDATA%\Phosphor`.
+No telemetry. Nothing goes online except the sensor download when you click it (nuget.org and github.com only); Report my cooler just opens a GitHub page in your browser. The Diagnostics tab and its export only read things on your PC. The UI runs on 127.0.0.1 with a random token. Settings and themes are in `%APPDATA%\Phosphor`.
+
+Phosphor doesn't install any drivers itself. The screen uses Windows' built-in WinUSB or HID drivers. Sensors come from LibreHardwareMonitor, which uses the PawnIO driver (it has its own installer you click through). Phosphor won't load a LibreHardwareMonitor older than 0.9.5, because those use the old WinRing0 driver with a known security hole. Theme files you import are size-checked and sanitized before anything is unpacked. The full security and reliability review is in [docs/AUDIT.md](docs/AUDIT.md).
 
 ## Building
 
@@ -115,8 +124,13 @@ GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -mod=vendor -trimpath -ldflags 
 # dev mode on Linux/macOS with a fake panel and sensors, UI at http://127.0.0.1:8790
 go run -mod=vendor ./cmd/phosphor
 
+# headless soak: memory, GC and CPU every 10 s against the fake panel
+go run -mod=vendor ./cmd/phosphor -soak 10m -theme "Dual Rings"
+
 go test -mod=vendor ./...
 ```
+
+Before a release, the hardware checks in [docs/TESTING.md](docs/TESTING.md) (sleep/wake, Modern Standby, USB replug, RGB software conflicts, 24-hour soak) are run on a real cooler.
 
 Layout: `internal/panel` USB protocol and reconnect logic, `internal/render` renderer and themes, `internal/sensors` sensor readers, `internal/lhmget` NuGet downloader, `internal/app` app core and web UI, `cmd/phosphor` tray, window and Windows stuff.
 
@@ -127,7 +141,7 @@ Layout: `internal/panel` USB protocol and reconnect logic, `internal/render` ren
   - NZXT Kraken: [liquidctl](https://github.com/liquidctl/liquidctl) and [AIOLCDUnchained](https://github.com/brokenmass/AIOLCDUnchained)
   - Corsair: [HydroScreen](https://github.com/UDPSendToFailed/HydroScreen)
   - Q565 image format: [seritools/q565](https://github.com/seritools/q565)
-- [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) (MPL-2.0) for sensors, downloaded at runtime.
+- [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) (MPL-2.0) for sensors, downloaded at runtime, with the [PawnIO](https://github.com/namazso/PawnIO.Setup) driver. NVIDIA readings use NVML from your graphics driver.
 - Fonts: Orbitron, Rajdhani, Share Tech Mono, Audiowide, Monoton, VT323 (OFL), Go fonts (BSD).
 - golang.org/x/image, x/sys, x/text (BSD), go-webview2 and go-winloader (MIT).
 

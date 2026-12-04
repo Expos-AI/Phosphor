@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        The log file is the most useful thing to attach.
+        The Diagnostics report is the most useful thing to attach: in Phosphor, open the Diagnostics tab and click Export report.
   - type: input
     id: cooler
     attributes:
@@ -17,7 +17,7 @@ body:
     id: version
     attributes:
       label: Phosphor version
-      description: Shown under the logo in the app (e.g. v1.3.2)
+      description: Shown under the logo in the app (e.g. v1.5.0)
     validations:
       required: true
   - type: textarea
@@ -35,8 +35,8 @@ body:
   - type: textarea
     id: log
     attributes:
-      label: Log
+      label: Diagnostics report or log
       description: |
-        Attach or paste `%APPDATA%\Phosphor\logs\phosphor.log` (Activity log page → Open log folder).
-        It contains your Windows username in file paths; edit it out if you like.
+        Diagnostics tab → Export report, or Activity log tab → Copy log for support. Both remove your Windows user name.
+        (The raw file is `%APPDATA%\Phosphor\logs\phosphor.log`; it has your user name in some paths.)
       render: text
