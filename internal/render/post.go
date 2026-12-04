@@ -139,6 +139,8 @@ var phosphorStops = []string{"#ff2a6d", "#ff7a00", "#ffd166", "#39ff9c"}
 // Splash draws the boot animation at progress p (0..1): a CRT power-on
 // flash, a phosphor ring sweeping in, the core igniting, then the name.
 func (r *Renderer) Splash(w, h int, p float64, version string) *image.RGBA {
+	r.mu.Lock() // its text uses this renderer's font faces and arena
+	defer r.mu.Unlock()
 	dst := image.NewRGBA(image.Rect(0, 0, w, h))
 	fillSolid(dst, color.NRGBA{4, 3, 8, 255})
 	s := math.Min(float64(w), float64(h)) / 480
