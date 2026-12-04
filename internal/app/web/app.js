@@ -23,7 +23,7 @@ const img = (path, extra = '') => `/api/${path}?t=${TOKEN}${extra}&_=${Date.now(
 let toastTimer;
 function toast(msg, err = false) {
   const t = $('#toast'); t.textContent = msg; t.className = 'show' + (err ? ' err' : '');
-  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.className = '', 2600);
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.className = '', Math.max(2600, msg.length * 55));
 }
 const fail = e => toast(e.message || String(e), true);
 function debounce(fn, ms) { let h; return (...a) => { clearTimeout(h); h = setTimeout(() => fn(...a), ms); }; }
@@ -196,7 +196,13 @@ $('#brightness').oninput = e => { briDragging = true; $('#briVal').textContent =
 $$('#orientation button').forEach(b => b.onclick = () => patchConfig(c => c.orientation = +b.dataset.v).then(renderDisplayControls).catch(fail));
 $('#btnPause').onclick = () => api('panel/pause?on=' + (S.panel.state === 'paused' ? '0' : '1'), { method: 'POST' }).then(pollState).catch(fail);
 $('#btnReconnect').onclick = () => api('panel/reconnect', { method: 'POST' }).then(() => toast('Reconnecting…')).catch(fail);
-$('#btnRestartUsb').onclick = () => api('panel/restart', { method: 'POST' }).then(() => toast('Repairing the USB device…')).catch(fail);
+$('#btnRestartUsb').onclick = async () => {
+  const b = $('#btnRestartUsb');
+  b.disabled = true;
+  toast('Repairing the USB device…');
+  try { toast(await api('panel/restart', { method: 'POST' })); } catch (err) { fail(err); }
+  finally { b.disabled = !S.admin; }
+};
 
 let galleryKey = '', thumbStamp = Date.now();
 setInterval(() => { thumbStamp = Date.now(); galleryKey = ''; }, 15000);

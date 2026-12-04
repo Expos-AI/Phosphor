@@ -173,7 +173,7 @@ func (r *Renderer) drawText(dst *image.RGBA, wd *Widget, g geom, text string, c 
 	if text == "" {
 		return
 	}
-	face := r.Fonts.Face(wd.Font, wd.Size*g.s)
+	face := r.faces.face(wd.Font, wd.Size*g.s)
 	m := face.Metrics()
 	adv := font.MeasureString(face, text)
 	x := fixed.Int26_6(g.x * 64)
@@ -499,7 +499,7 @@ func (r *Renderer) drawImage(dst *image.RGBA, t *Theme, wd *Widget, g geom) {
 func (r *Renderer) measure(wd *Widget, g geom, c Context) (x, y, w, h float64) {
 	switch wd.Kind {
 	case "text", "sensor", "clock":
-		face := r.Fonts.Face(wd.Font, wd.Size*g.s)
+		face := r.faces.face(wd.Font, wd.Size*g.s)
 		adv := float64(font.MeasureString(face, r.widgetText(wd, c))) / 64
 		m := face.Metrics()
 		hgt := float64(m.Ascent+m.Descent) / 64
@@ -533,6 +533,10 @@ type Box struct {
 
 // Boxes measures every widget, for hit-testing in the editor.
 func (r *Renderer) Boxes(t *Theme, c Context) []Box {
+	// measure draws on this renderer's font faces, which the render loop
+	// may be using right now.
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if c.Now.IsZero() {
 		c.Now = time.Now()
 	}

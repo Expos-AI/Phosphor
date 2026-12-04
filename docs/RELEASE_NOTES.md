@@ -1,3 +1,11 @@
+## Phosphor 1.5.1 (beta)
+
+A fix release for 1.5.0.
+
+- **No more random crash while the screen is updating.** The panel, the editor preview and the theme gallery could draw text at the same moment and trip over each other, which closed Phosphor with "slice bounds out of range". Each one now draws with its own fonts.
+- **Repair USB device does something when the screen has dropped off.** If Windows lists the screen as an "Unknown USB Device" (Port Reset Failed), the button now reinstalls it on the screen's own USB port. It also tells you what it did. If Windows can't see the screen at all, it says so instead of showing "Repairing…": that needs the PSU switched off for 30 seconds.
+- Clearer USB repair messages in the log. Errors that only meant the screen had dropped off are no longer labelled "needs administrator".
+
 ## Phosphor 1.5.0 (beta)
 
 A reliability and efficiency release: no new themes, a lot less going on under the hood. The full list, file by file, is in [docs/AUDIT.md](https://github.com/Expos-AI/phosphor/blob/main/docs/AUDIT.md).
