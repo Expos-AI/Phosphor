@@ -176,10 +176,12 @@ function renderDisplayControls() {
   if (!vivDragging) { $('#vivid').value = c.vivid; $('#vivVal').textContent = c.vivid ? c.vivid + '%' : 'off'; }
   $$('#orientation button').forEach(b => b.classList.toggle('on', +b.dataset.v === c.orientation));
   $$('#transition button').forEach(b => b.classList.toggle('on', b.dataset.v === c.transition));
+  $$('#clockFormat button').forEach(b => b.classList.toggle('on', b.dataset.v === c.clockFormat));
   $('#splash').checked = !!c.splash;
 }
 const saveVivid = debounce(v => patchConfig(c => c.vivid = v).catch(fail).finally(() => vivDragging = false), 150);
 $('#vivid').oninput = e => { vivDragging = true; $('#vivVal').textContent = +e.target.value ? e.target.value + '%' : 'off'; saveVivid(+e.target.value); };
+$$('#clockFormat button').forEach(b => b.onclick = () => patchConfig(c => c.clockFormat = b.dataset.v).then(() => { renderDisplayControls(); thumbStamp = Date.now(); }).catch(fail));
 $$('#transition button').forEach(b => b.onclick = () => patchConfig(c => c.transition = b.dataset.v).then(renderDisplayControls).catch(fail));
 $('#splash').onchange = e => patchConfig(c => c.splash = e.target.checked).catch(fail);
 $('#btnSplash').onclick = () => api('panel/splash', { method: 'POST' }).catch(fail);

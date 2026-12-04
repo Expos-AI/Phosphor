@@ -228,3 +228,34 @@ func TestRepairsAreRateLimited(t *testing.T) {
 		t.Fatalf("%d reinstalls in 12s; a failing panel must not be hammered", ri)
 	}
 }
+
+func TestDropOffWaitsInsteadOfRepairing(t *testing.T) {
+	f := NewFake()
+	l := NewLink(f, Options{Keepalive: 20 * time.Millisecond, AllowDeviceReset: true})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go l.Run(ctx)
+	go func() {
+		for ctx.Err() == nil {
+			if _, gen, ok := l.Profile(); ok {
+				l.Submit([]byte{1, 2, 3}, gen)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+	waitFor(t, "connect", 3*time.Second, func() bool { return l.Status().State == StateStreaming })
+	// Two self-inflicted drops, like a cooler screen settling after a cold boot.
+	for i := 0; i < 2; i++ {
+		f.mu.Lock()
+		f.GoneWrites = 1
+		f.mu.Unlock()
+		waitFor(t, "drop", 3*time.Second, func() bool { return l.Status().State != StateStreaming })
+		waitFor(t, "back", 8*time.Second, func() bool { return l.Status().State == StateStreaming })
+	}
+	f.mu.Lock()
+	r, ri := f.Restarts, f.Reinstalls
+	f.mu.Unlock()
+	if r != 0 || ri != 0 {
+		t.Fatalf("restarted/reinstalled a screen that came back on its own: %d restarts, %d reinstalls", r, ri)
+	}
+}

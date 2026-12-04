@@ -26,6 +26,9 @@ type Context struct {
 	Round bool
 	// Raw skips the shape adaptation (the editor works in design space).
 	Raw bool
+	// Clock is "24h" (default), "12h" or "12h-ampm"; it overrides the hour
+	// format of every clock widget.
+	Clock string
 }
 
 // Renderer draws themes. It caches decoded media between frames.
@@ -227,6 +230,45 @@ func FormatClock(pattern string, t time.Time) string {
 		}
 	}
 	return b.String()
+}
+
+// ClockPattern rewrites a pattern's hours for the chosen clock style.
+func ClockPattern(pattern, style string) string {
+	if style != "12h" && style != "12h-ampm" {
+		return pattern
+	}
+	var b strings.Builder
+	hasHour, hasTT := false, strings.Contains(pattern, "tt")
+	for i := 0; i < len(pattern); {
+		if pattern[i] == '\'' { // keep 'literal' text as is
+			j := strings.IndexByte(pattern[i+1:], '\'')
+			if j < 0 {
+				b.WriteString(pattern[i:])
+				break
+			}
+			b.WriteString(pattern[i : i+j+2])
+			i += j + 2
+			continue
+		}
+		switch {
+		case strings.HasPrefix(pattern[i:], "HH"), strings.HasPrefix(pattern[i:], "hh"):
+			b.WriteString("h")
+			hasHour = true
+			i += 2
+		case pattern[i] == 'H' || pattern[i] == 'h':
+			b.WriteString("h")
+			hasHour = true
+			i++
+		default:
+			b.WriteByte(pattern[i])
+			i++
+		}
+	}
+	out := b.String()
+	if style == "12h-ampm" && hasHour && !hasTT {
+		out += " tt"
+	}
+	return out
 }
 
 func clockToken(tk string, t time.Time) string {

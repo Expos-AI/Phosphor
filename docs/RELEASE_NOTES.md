@@ -1,3 +1,8 @@
+## Phosphor 1.4.4 (beta)
+
+- **Fewer drop-outs right after startup.** Some screens briefly drop off USB on their own in the first seconds after a cold boot. Phosphor used to answer that by reinstalling the device, which added another disconnect. Now it recognises a screen that dropped off by itself and just waits a few seconds for it to come back. Repairs only kick in if it keeps happening.
+- **12-hour clock.** New Clock setting on the Display page: 12-hour, 12-hour + AM/PM, or 24-hour. It applies to every theme.
+
 ## Phosphor 1.4.3 (beta)
 
 Makes problems much easier to report.

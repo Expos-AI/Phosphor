@@ -118,6 +118,12 @@ type Options struct {
 // ErrBusy marks an open that failed because another program holds the device.
 var ErrBusy = errors.New("device busy")
 
+// ErrGone marks a transfer that failed because the device dropped off the
+// bus by itself. It re-enumerates within seconds, so the right move is to
+// wait for it, not to restart or reinstall it (each of those is one more
+// disconnect).
+var ErrGone = errors.New("device dropped off USB")
+
 // repairBudget keeps the watchdog from hammering a device. Repeated
 // restarts and reinstalls in quick succession can push a struggling
 // controller into a full lockup ("Port Reset Failed"), so they are spaced
@@ -309,6 +315,7 @@ func (l *Link) Run(ctx context.Context) {
 	var brokenSince time.Time
 	var budget repairBudget
 	blockedNoted := ""
+	goneInARow := 0
 	for ctx.Err() == nil {
 		if l.isPaused() {
 			l.setState(StatePaused, "")
@@ -397,6 +404,7 @@ func (l *Link) Run(ctx context.Context) {
 		}
 		if time.Since(started) > 2*time.Minute {
 			backoff = time.Second // it ran fine for a while; start the ladder over
+			goneInARow = 0
 		}
 		if err == nil { // kicked / paused: reconnect straight away
 			backoff = time.Second
@@ -432,6 +440,18 @@ func (l *Link) Run(ctx context.Context) {
 			continue
 		}
 		blockedNoted = ""
+
+		if errors.Is(err, ErrGone) {
+			goneInARow++
+			if goneInARow <= 4 {
+				logx.Info("panel: the screen dropped off USB by itself; waiting for it to come back")
+				if !sleepCtx(ctx, 4*time.Second, l.kick) {
+					return
+				}
+				continue
+			}
+			// It keeps vanishing: fall through to the normal (rate-limited) repairs.
+		}
 
 		// Escalation: plain reconnects first; if the panel keeps failing,
 		// restart its device node, then reinstall it. Both are spaced out
@@ -581,6 +601,11 @@ func (l *Link) session(ctx context.Context, ref DeviceRef) error {
 		if err := l.writeFrame(t, drv, prof, payload); err != nil {
 			writeFails++
 			logx.Warn("panel: write failed (%d in a row): %v", writeFails, err)
+			if errors.Is(err, ErrGone) {
+				// The screen dropped off USB on its own; retrying the stale
+				// handle just produces "unrecognised command" errors.
+				return fmt.Errorf("write: %w", err)
+			}
 			if writeFails == 1 {
 				// One soft retry after clearing the pipe's halt/stall state.
 				_ = t.ResetPipes()

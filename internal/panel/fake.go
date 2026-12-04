@@ -3,6 +3,7 @@ package panel
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 )
@@ -14,6 +15,7 @@ type Fake struct {
 	Present     bool
 	PM, SUB     byte
 	FailWrites  int // fail this many upcoming writes
+	GoneWrites  int // fail this many upcoming writes as "dropped off USB"
 	HangUntil   time.Time
 	LastPayload []byte
 	Frames      int
@@ -92,6 +94,10 @@ type fakeT struct {
 func (t *fakeT) Write(ep byte, data []byte, _ time.Duration) (int, error) {
 	t.f.mu.Lock()
 	defer t.f.mu.Unlock()
+	if t.f.GoneWrites > 0 {
+		t.f.GoneWrites--
+		return 0, fmt.Errorf("simulated: device not functioning (%w)", ErrGone)
+	}
 	if t.f.FailWrites > 0 {
 		t.f.FailWrites--
 		return 0, errors.New("simulated I/O error")

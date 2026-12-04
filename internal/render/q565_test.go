@@ -92,3 +92,19 @@ func TestQ565RoundTrip(t *testing.T) {
 		t.Logf("note: %d bytes vs %d raw", len(enc), raw)
 	}
 }
+
+func TestClockPattern(t *testing.T) {
+	cases := map[[2]string]string{
+		{"HH:mm", "24h"}:            "HH:mm",
+		{"HH:mm", "12h"}:            "h:mm",
+		{"HH:mm:ss", "12h-ampm"}:    "h:mm:ss tt",
+		{"dddd d MMMM", "12h-ampm"}: "dddd d MMMM",
+		{"'Hi' HH:mm", "12h"}:       "'Hi' h:mm",
+		{"hh:mm tt", "12h-ampm"}:    "h:mm tt",
+	}
+	for in, want := range cases {
+		if got := ClockPattern(in[0], in[1]); got != want {
+			t.Errorf("%q/%s = %q, want %q", in[0], in[1], got, want)
+		}
+	}
+}

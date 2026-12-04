@@ -311,9 +311,18 @@ func (t *winusbTransport) Write(ep byte, data []byte, timeout time.Duration) (in
 	}
 	r, _, e := procWritePipe.Call(t.usb, uintptr(ep), ptr, uintptr(len(data)), uintptr(unsafe.Pointer(&n)), 0)
 	if r == 0 {
-		return int(n), fmt.Errorf("WinUsb_WritePipe: %w", e)
+		return int(n), wrapGone("WinUsb_WritePipe", e)
 	}
 	return int(n), nil
+}
+
+// wrapGone tags errors that mean the device left the bus.
+func wrapGone(op string, e error) error {
+	if errors.Is(e, windows.ERROR_GEN_FAILURE) || errors.Is(e, windows.ERROR_DEVICE_NOT_CONNECTED) ||
+		errors.Is(e, windows.ERROR_NO_SUCH_DEVICE) || errors.Is(e, windows.ERROR_BAD_COMMAND) {
+		return fmt.Errorf("%s: %w (%w)", op, e, ErrGone)
+	}
+	return fmt.Errorf("%s: %w", op, e)
 }
 
 func (t *winusbTransport) Read(ep byte, size int, timeout time.Duration) ([]byte, error) {
@@ -327,7 +336,7 @@ func (t *winusbTransport) Read(ep byte, size int, timeout time.Duration) ([]byte
 	var n uint32
 	r, _, e := procReadPipe.Call(t.usb, uintptr(ep), uintptr(unsafe.Pointer(&buf[0])), uintptr(size), uintptr(unsafe.Pointer(&n)), 0)
 	if r == 0 {
-		return nil, fmt.Errorf("WinUsb_ReadPipe: %w", e)
+		return nil, wrapGone("WinUsb_ReadPipe", e)
 	}
 	return buf[:n], nil
 }

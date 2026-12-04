@@ -16,9 +16,10 @@ type Config struct {
 	VideoFPS    int    `json:"videoFps"`    // render rate when the background moves
 	Quality     int    `json:"quality"`     // JPEG quality
 	Fahrenheit  bool   `json:"fahrenheit"`
-	Vivid       int    `json:"vivid"`      // 0..100 mid-tone + colour boost
-	Transition  string `json:"transition"` // theme-change effect
-	Splash      bool   `json:"splash"`     // boot animation when the panel connects
+	Vivid       int    `json:"vivid"`       // 0..100 mid-tone + colour boost
+	Transition  string `json:"transition"`  // theme-change effect
+	ClockFormat string `json:"clockFormat"` // "24h", "12h" or "12h-ampm"
+	Splash      bool   `json:"splash"`      // boot animation when the panel connects
 
 	Carousel        bool     `json:"carousel"`
 	CarouselThemes  []string `json:"carouselThemes"`
@@ -51,7 +52,7 @@ func defaultConfig() Config {
 		ActiveTheme: "Dual Rings", Brightness: 100, FPS: 10, VideoFPS: 24, Quality: 90,
 		CarouselSeconds: 30, NightStart: "23:00", NightEnd: "07:00", NightBrightness: 25,
 		AllowDeviceReset: true, HealthCheck: true, CloseTRCC: true,
-		Vivid: 30, Transition: "glitch", Splash: true,
+		Vivid: 30, Transition: "glitch", Splash: true, ClockFormat: "24h",
 	}
 }
 
@@ -75,6 +76,9 @@ func (c *Config) sanitize() {
 	}
 	if !ok {
 		c.Transition = d.Transition
+	}
+	if c.ClockFormat != "12h" && c.ClockFormat != "12h-ampm" {
+		c.ClockFormat = "24h"
 	}
 	if c.NightStart == "" {
 		c.NightStart = d.NightStart

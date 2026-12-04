@@ -19,7 +19,7 @@ import (
 	"github.com/Expos-AI/phosphor/internal/sensors"
 )
 
-const Version = "1.4.3"
+const Version = "1.4.4"
 
 // Platform is the OS-specific glue the app needs.
 type Platform interface {
@@ -400,6 +400,7 @@ func (a *App) renderCtx(cfg Config) render.Context {
 		Fahrenheit: cfg.Fahrenheit,
 		VideoFPS:   cfg.VideoFPS,
 		FFmpeg:     a.ffmpeg(cfg.FFmpegPath),
+		Clock:      cfg.ClockFormat,
 	}
 }
 

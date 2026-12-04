@@ -64,7 +64,7 @@ func (r *Renderer) widgetText(wd *Widget, c Context) string {
 		if f == "" {
 			f = "HH:mm"
 		}
-		return wd.Text + FormatClock(f, c.Now) + wd.Suffix
+		return wd.Text + FormatClock(ClockPattern(f, c.Clock), c.Now) + wd.Suffix
 	}
 	return wd.Text
 }
