@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -217,17 +218,17 @@ func (winPlatform) OpenPath(p string) error {
 	return cmd.Start()
 }
 
-// RestartPresent power-cycles every connected panel (the "Restart USB device"
-// button).
-func (w winPlatform) RestartPresent() error {
+// RestartPresent repairs the screen's USB device (the "Repair USB device"
+// button) and says what it did, for the toast in the UI.
+func (w winPlatform) RestartPresent() (string, error) {
 	refs, err := w.backend.Find()
 	if err != nil {
-		return err
+		return "", err
 	}
 	if len(refs) == 0 {
-		logx.Info("no panel visible; asking Windows to rescan USB instead")
-		return w.backend.Rescan()
+		return w.repairMissing()
 	}
+	reinstalled := false
 	for _, r := range refs {
 		if !r.Broken() {
 			if err := w.backend.RestartDevice(r); err == nil {
@@ -238,9 +239,47 @@ func (w winPlatform) RestartPresent() error {
 			}
 		}
 		if err := w.backend.Reinstall(r); err != nil {
-			return err
+			return "", fmt.Errorf("couldn't repair the screen's USB device: %w", err)
 		}
 		logx.Info("reinstalled %s", r.InstanceID)
+		reinstalled = true
 	}
-	return nil
+	if reinstalled {
+		return "Reinstalled the screen's USB device. Reconnecting…", nil
+	}
+	return "Restarted the screen's USB device. Reconnecting…", nil
+}
+
+// repairMissing handles the button when Windows doesn't list the screen. If
+// the screen's port holds an "Unknown USB Device" (it failed to enumerate),
+// that node is reinstalled; either way USB is rescanned.
+func (w winPlatform) repairMissing() (string, error) {
+	type failedPorts interface {
+		FailedPorts() ([]panel.DeviceRef, error)
+	}
+	var fixed int
+	if fp, ok := w.backend.(failedPorts); ok {
+		failed, err := fp.FailedPorts()
+		if err != nil {
+			logx.Warn("looking for failed USB ports: %v", err)
+		}
+		for _, r := range failed {
+			logx.Info("screen's port has %s (problem %d); reinstalling it", r.InstanceID, r.Problem)
+			if err := w.backend.Reinstall(r); err != nil {
+				logx.Warn("reinstall of %s failed: %v", r.InstanceID, err)
+				continue
+			}
+			fixed++
+		}
+	}
+	if fixed == 0 {
+		logx.Info("no panel visible; asking Windows to rescan USB instead")
+	}
+	if err := w.backend.Rescan(); err != nil {
+		logx.Warn("USB rescan: %v", err)
+	}
+	if fixed > 0 {
+		return "Windows had the screen as an \"Unknown USB Device\"; reinstalled it and rescanned USB. If it doesn't come back, shut down and switch the PSU off for 30 seconds.", nil
+	}
+	return "", errors.New("Windows doesn't see the screen at all, so there's nothing to restart (rescanned USB anyway). Its controller is probably hung: shut down, switch the PSU off for 30 seconds, then boot.")
 }

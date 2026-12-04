@@ -386,7 +386,7 @@ func locate(instance string) (uint32, error) {
 	}
 	r, _, _ := procLocateDevNode.Call(uintptr(unsafe.Pointer(&inst)), uintptr(unsafe.Pointer(p)), cmLocateNormal)
 	if r != 0 {
-		return 0, fmt.Errorf("CM_Locate_DevNode(%q) = CR %d", instance, r)
+		return 0, fmt.Errorf("CM_Locate_DevNode(%q) = %s", instance, crText(r))
 	}
 	return inst, nil
 }
@@ -397,11 +397,11 @@ func (WinUSB) RestartDevice(ref DeviceRef) error {
 		return err
 	}
 	if r, _, _ := procDisableDevNode.Call(uintptr(inst), cmDisableUINotOK); r != 0 {
-		return fmt.Errorf("CM_Disable_DevNode = CR %d (needs administrator)", r)
+		return fmt.Errorf("CM_Disable_DevNode = %s", crText(r))
 	}
 	time.Sleep(700 * time.Millisecond)
 	if r, _, _ := procEnableDevNode.Call(uintptr(inst), 0); r != 0 {
-		return fmt.Errorf("CM_Enable_DevNode = CR %d", r)
+		return fmt.Errorf("CM_Enable_DevNode = %s", crText(r))
 	}
 	return nil
 }
@@ -444,10 +444,10 @@ func removeDevNode(instance string) error {
 	name := make([]uint16, 260)
 	r, _, _ := procQueryRemove.Call(uintptr(inst), uintptr(unsafe.Pointer(&veto)), uintptr(unsafe.Pointer(&name[0])), uintptr(len(name)), cmRemoveNoRestart|cmRemoveUINotOK)
 	if r != 0 {
-		return fmt.Errorf("device removal refused (CR %d, veto %d by %s)", r, veto, windows.UTF16ToString(name))
+		return fmt.Errorf("device removal refused (%s, veto %d by %s)", crText(r), veto, windows.UTF16ToString(name))
 	}
 	if r, _, _ := procUninstallNode.Call(uintptr(inst), 0); r != 0 {
-		return fmt.Errorf("CM_Uninstall_DevNode = CR %d", r)
+		return fmt.Errorf("CM_Uninstall_DevNode = %s", crText(r))
 	}
 	return nil
 }
@@ -458,7 +458,87 @@ func (WinUSB) Rescan() error {
 		return err
 	}
 	if r, _, _ := procReenumerate.Call(uintptr(root), cmReenumSynchronous); r != 0 {
-		return fmt.Errorf("CM_Reenumerate_DevNode = CR %d", r)
+		return fmt.Errorf("CM_Reenumerate_DevNode = %s", crText(r))
 	}
 	return nil
+}
+
+// crText names a configuration manager result. Only CR_ACCESS_DENIED means
+// missing admin rights; the codes seen in the field with a dropping panel
+// (5, 13, 23) mean the device node went away or Windows refused to remove it.
+func crText(r uintptr) string {
+	name := map[uintptr]string{
+		0x05: "invalid device node, the device went away",
+		0x0D: "no such device node, the device isn't connected",
+		0x13: "failure",
+		0x17: "removal vetoed by Windows or another program",
+		0x33: "access denied, needs administrator",
+	}[r]
+	if name == "" {
+		return fmt.Sprintf("CR %d", r)
+	}
+	return fmt.Sprintf("CR %d (%s)", r, name)
+}
+
+// FailedPorts finds "Unknown USB Device" nodes (Device Descriptor Request
+// Failed, Port Reset Failed, ...) on a USB port where a known panel was last
+// seen. A device that fails to enumerate gets a placeholder USB\VID_0000 id,
+// so Find can't see the panel while it's stuck like that; this is the node
+// Device Manager shows with the yellow warning instead.
+func (WinUSB) FailedPorts() ([]DeviceRef, error) {
+	set, err := windows.SetupDiGetClassDevsEx(nil, "USB", 0, windows.DIGCF_ALLCLASSES, 0, "")
+	if err != nil {
+		return nil, err
+	}
+	defer set.Close()
+	type node struct {
+		id, loc string
+		present bool
+		problem uint32
+	}
+	panelLocs := map[string]bool{}
+	var unknown []node
+	for i := 0; ; i++ {
+		data, err := set.EnumDeviceInfo(i)
+		if err != nil {
+			if errors.Is(err, windows.ERROR_NO_MORE_ITEMS) {
+				break
+			}
+			continue
+		}
+		id, err := set.DeviceInstanceID(data)
+		if err != nil {
+			continue
+		}
+		loc := ""
+		if v, err := set.DeviceRegistryProperty(data, windows.SPDRP_LOCATION_INFORMATION); err == nil {
+			loc, _ = v.(string)
+		}
+		if loc == "" {
+			continue
+		}
+		up := strings.ToUpper(id)
+		if strings.HasPrefix(up, `USB\VID_0000&PID_`) {
+			var st, prob uint32
+			// Fails with CR_NO_SUCH_DEVINST for nodes that aren't present.
+			if windows.CM_Get_DevNode_Status(&st, &prob, data.DevInst, 0) == nil {
+				unknown = append(unknown, node{id: id, loc: loc, present: true, problem: prob})
+			}
+			continue
+		}
+		if vid, pid, ok := ParseUSBID(id); ok && Lookup(vid, pid) != nil && !strings.Contains(up, "&MI_") {
+			panelLocs[loc] = true
+		}
+	}
+	var out []DeviceRef
+	for _, n := range unknown {
+		if panelLocs[n.loc] {
+			p := n.problem
+			if p == 0 {
+				p = 999
+			}
+			out = append(out, DeviceRef{InstanceID: n.id, Problem: p})
+		}
+	}
+	return out, nil
 }
