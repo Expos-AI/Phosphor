@@ -184,16 +184,17 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 			httpErr(w, 400, fmt.Errorf("restarting the USB device needs Phosphor to run as administrator"))
 			return
 		}
-		go func() {
-			logx.Info("user: restart USB device")
-			a.Link.SetPaused(true)
-			time.Sleep(500 * time.Millisecond)
-			if err := restartPresent(a); err != nil {
-				logx.Warn("device restart: %v", err)
-			}
-			a.Link.SetPaused(false)
-		}()
-		writeJSON(w, "ok")
+		logx.Info("user: restart USB device")
+		a.Link.SetPaused(true)
+		time.Sleep(500 * time.Millisecond)
+		msg, err := restartPresent(a)
+		a.Link.SetPaused(false)
+		if err != nil {
+			logx.Warn("device restart: %v", err)
+			httpErr(w, 500, err)
+			return
+		}
+		writeJSON(w, msg)
 	case path == "sensors/setup" && r.Method == http.MethodPost:
 		ss, ok := a.Plat.(sensorSetup)
 		if !ok {
@@ -265,12 +266,12 @@ type sensorSetup interface {
 	SensorSetupStatus() any
 }
 
-func restartPresent(a *App) error {
-	type restarter interface{ RestartPresent() error }
+func restartPresent(a *App) (string, error) {
+	type restarter interface{ RestartPresent() (string, error) }
 	if rs, ok := a.Plat.(restarter); ok {
 		return rs.RestartPresent()
 	}
-	return fmt.Errorf("not supported")
+	return "", fmt.Errorf("repairing the USB device is only available on Windows")
 }
 
 func (s *Server) state(w http.ResponseWriter) {
