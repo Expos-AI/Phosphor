@@ -130,7 +130,7 @@ func (r *Renderer) drawRain(dst *image.RGBA, t *Theme, wd *Widget, g geom, c Con
 	key := wd.Font + "|" + strconv.Itoa(int(size*4))
 	if rs.atlasKey != key {
 		rs.atlas = map[byte]*image.Alpha{}
-		face := r.Fonts.Face(fontOr(wd.Font, "Share Tech Mono"), size)
+		face := r.faces.face(fontOr(wd.Font, "Share Tech Mono"), size)
 		m := face.Metrics()
 		cell := int(math.Ceil(size))
 		for i := 0; i < len(rainGlyphs); i++ {

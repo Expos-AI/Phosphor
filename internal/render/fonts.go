@@ -18,13 +18,19 @@ import (
 	"golang.org/x/image/font/sfnt"
 )
 
-// Fonts resolves font names to faces. Built-in Go fonts are always present;
-// installed system fonts (Segoe UI, Bahnschrift, ...) are discovered at start.
+// Fonts resolves font names to parsed fonts. Built-in Go fonts are always
+// present; installed system fonts (Segoe UI, Bahnschrift, ...) are discovered
+// at start.
+//
+// A Fonts is shared by every Renderer, but the font.Face values made from it
+// are not: an opentype.Face keeps a scratch rasterizer and buffer, so two
+// goroutines drawing with one face corrupt each other's glyphs (seen as
+// "slice bounds out of range" panics in vector.fixedLineTo). Each Renderer
+// therefore keeps its own faceCache; parsed fonts are safe to share.
 type Fonts struct {
 	mu     sync.Mutex
 	files  map[string]string // display name -> file path
 	parsed map[string]*opentype.Font
-	faces  map[faceKey]font.Face
 }
 
 type faceKey struct {
@@ -68,7 +74,7 @@ func init() {
 const DefaultFont = "Go Medium"
 
 func NewFonts(dirs ...string) *Fonts {
-	f := &Fonts{files: map[string]string{}, parsed: map[string]*opentype.Font{}, faces: map[faceKey]font.Face{}}
+	f := &Fonts{files: map[string]string{}, parsed: map[string]*opentype.Font{}}
 	for name, data := range builtinFonts {
 		if ft, err := opentype.Parse(data); err == nil {
 			f.parsed[name] = ft
@@ -144,30 +150,41 @@ func (f *Fonts) Names() []string {
 	return append(out, sys...)
 }
 
-// Face returns a cached face for name at size px, falling back to the default.
-func (f *Fonts) Face(name string, size float64) font.Face {
+// font returns the parsed font for name, falling back to the default.
+func (f *Fonts) font(name string) *opentype.Font {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if ft := f.loadLocked(name); ft != nil {
+		return ft
+	}
+	return f.parsed[DefaultFont]
+}
+
+// faceCache holds font faces for one Renderer. It is not safe for concurrent
+// use; the owning Renderer guards it with its own mutex.
+type faceCache struct {
+	fonts *Fonts
+	faces map[faceKey]font.Face
+}
+
+// face returns a cached face for name at size px, falling back to the default.
+func (fc *faceCache) face(name string, size float64) font.Face {
 	if size < 4 {
 		size = 4
 	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
 	k := faceKey{name, size}
-	if fc, ok := f.faces[k]; ok {
-		return fc
+	if face, ok := fc.faces[k]; ok {
+		return face
 	}
-	ft := f.loadLocked(name)
-	if ft == nil {
-		ft = f.parsed[DefaultFont]
-	}
-	fc, err := opentype.NewFace(ft, &opentype.FaceOptions{Size: size, DPI: 72, Hinting: font.HintingNone})
+	face, err := opentype.NewFace(fc.fonts.font(name), &opentype.FaceOptions{Size: size, DPI: 72, Hinting: font.HintingNone})
 	if err != nil {
-		fc, _ = opentype.NewFace(f.parsed[DefaultFont], &opentype.FaceOptions{Size: size, DPI: 72})
+		face, _ = opentype.NewFace(fc.fonts.font(DefaultFont), &opentype.FaceOptions{Size: size, DPI: 72})
 	}
-	if len(f.faces) > 256 {
-		f.faces = map[faceKey]font.Face{}
+	if fc.faces == nil || len(fc.faces) > 256 {
+		fc.faces = map[faceKey]font.Face{}
 	}
-	f.faces[k] = fc
-	return fc
+	fc.faces[k] = face
+	return face
 }
 
 func (f *Fonts) loadLocked(name string) *opentype.Font {

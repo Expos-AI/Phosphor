@@ -42,6 +42,7 @@ type Renderer struct {
 	Fonts *Fonts
 
 	mu       sync.Mutex
+	faces    faceCache // this renderer's own font faces (see Fonts)
 	images   imageCache
 	gifKey   string
 	gif      *gifAnim
@@ -62,7 +63,7 @@ type Renderer struct {
 }
 
 func NewRenderer(f *Fonts) *Renderer {
-	return &Renderer{Fonts: f, hist: map[string]*history{}, gifStart: time.Now(), anim: map[string]*animState{}}
+	return &Renderer{Fonts: f, faces: faceCache{fonts: f}, hist: map[string]*history{}, gifStart: time.Now(), anim: map[string]*animState{}}
 }
 
 // Busy reports whether the last frame had values still easing or alerts
