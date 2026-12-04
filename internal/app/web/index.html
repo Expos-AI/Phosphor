@@ -15,6 +15,7 @@
     <button data-tab="sensors"><i>≋</i>Sensors</button>
     <button data-tab="settings"><i>⚙</i>Settings</button>
     <button data-tab="log"><i>☰</i>Activity log</button>
+    <button data-tab="diag"><i>✚</i>Diagnostics</button>
   </nav>
   <div class="side-status" id="sideStatus"><span class="dot"></span><span class="txt">Starting…</span></div>
 </aside>
@@ -127,6 +128,7 @@
         <label class="field">Refresh rate (GIF / video / screen) <select id="s_videoFps"><option>10</option><option>15</option><option>20</option><option>24</option><option>30</option></select></label>
         <label class="field">JPEG quality <span id="qVal"></span><input type="range" id="s_quality" min="50" max="100"></label>
         <label class="check"><input type="checkbox" id="s_fahrenheit"> Show temperatures in °F</label>
+        <label class="check"><input type="checkbox" id="s_smoothValues"> Glide smoothly between sensor readings (turn off to use the least CPU: the screen then updates once a second)</label>
       </div>
       <div class="card">
         <h3>Theme carousel</h3>
@@ -151,6 +153,7 @@
         <label class="check"><input type="checkbox" id="s_allowDeviceReset"> Automatically repair the screen's USB device if it stops responding or its driver fails (restart, then uninstall + rescan). Thermalright screens only.</label>
         <p class="muted small" id="adminNote"></p>
         <label class="check"><input type="checkbox" id="s_closeTRCC"> Close TRCC automatically if it starts (two apps driving the screen make it drop out)</label>
+        <label class="check"><input type="checkbox" id="s_screenOffWithDisplay"> Turn the cooler screen black while the monitors are off or the PC sleeps</label>
         <label class="check"><input type="checkbox" id="s_healthCheck"> Check every 5 minutes that the screen still answers (catches it silently falling back to its logo)</label>
         <label class="check"><input type="checkbox" id="s_autostart"> Start with Windows (no UAC prompt)</label>
         <label class="check"><input type="checkbox" id="s_verbose"> Detailed logging</label>
@@ -171,6 +174,19 @@
         <button class="btn" id="restoreThemes" title="Puts every built-in theme back to its original design; your own themes are kept">Restore built-in themes</button>
         <span class="muted" id="settingsSaved"></span>
       </div>
+    </div>
+  </section>
+
+  <!-- DIAGNOSTICS -->
+  <section id="tab-diag" class="tab">
+    <div class="card">
+      <div class="row between"><h3>Diagnostics</h3><span class="row gap"><button class="btn small" id="diagRefresh">Refresh</button><button class="btn small" id="diagExport" title="Saves the checks, the numbers below and the recent log as a text file, with your Windows user name removed">Export report</button></span></div>
+      <p class="muted small">Checks for the usual causes of a screen that drops out or sensors that stay empty. Everything here is read on this PC; nothing is sent anywhere.</p>
+      <div id="diagChecks" class="diag-checks"></div>
+    </div>
+    <div class="card">
+      <h3>Live numbers</h3>
+      <div id="diagNums" class="diag-nums"></div>
     </div>
   </section>
 

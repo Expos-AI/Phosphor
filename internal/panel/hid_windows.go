@@ -59,6 +59,12 @@ type hidTransport struct {
 	rdEvent  windows.Handle
 	wrEvent  windows.Handle
 	pathName string
+	wbuf     []byte // reused output report buffer
+	pk       []byte // reused WriteReports buffer
+	// The kernel writes to an OVERLAPPED after WriteFile/ReadFile return, so
+	// it must live on the heap: a local could move when the goroutine's
+	// stack grows.
+	rdOv, wrOv *windows.Overlapped
 }
 
 // openHID opens the first path whose output report is usable (some devices
@@ -103,31 +109,41 @@ func openHIDPath(path string) (*hidTransport, error) {
 	var caps hidCaps
 	procHidPGetCaps.Call(pp, uintptr(unsafe.Pointer(&caps)))
 	procHidFreePreparsed.Call(pp)
-	rd, _ := windows.CreateEvent(nil, 1, 0, nil)
-	wr, _ := windows.CreateEvent(nil, 1, 0, nil)
+	rd, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		windows.CloseHandle(h)
+		return nil, fmt.Errorf("CreateEvent: %w", err)
+	}
+	wr, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		windows.CloseHandle(rd)
+		windows.CloseHandle(h)
+		return nil, fmt.Errorf("CreateEvent: %w", err)
+	}
 	return &hidTransport{h: h, in: int(caps.InputLen), out: int(caps.OutputLen), feat: int(caps.FeatureLen),
-		rdEvent: rd, wrEvent: wr, pathName: path}, nil
+		rdEvent: rd, wrEvent: wr, pathName: path,
+		rdOv: new(windows.Overlapped), wrOv: new(windows.Overlapped)}, nil
 }
 
 func (t *hidTransport) ReportLen() int { return t.out - 1 }
 
-func (t *hidTransport) overlapped(ev windows.Handle, fn func(*windows.Overlapped) error, timeout time.Duration) (uint32, error) {
-	ov := windows.Overlapped{HEvent: ev}
+func (t *hidTransport) overlapped(ov *windows.Overlapped, ev windows.Handle, fn func(*windows.Overlapped) error, timeout time.Duration) (uint32, error) {
+	*ov = windows.Overlapped{HEvent: ev}
 	windows.ResetEvent(ev)
-	err := fn(&ov)
+	err := fn(ov)
 	if err != nil && !errors.Is(err, windows.ERROR_IO_PENDING) {
-		return 0, err
+		return 0, wrapGone("HID", err)
 	}
 	ev2, _ := windows.WaitForSingleObject(ev, uint32(timeout/time.Millisecond))
 	if ev2 != windows.WAIT_OBJECT_0 {
-		windows.CancelIoEx(t.h, &ov)
+		windows.CancelIoEx(t.h, ov)
 		var n uint32
-		windows.GetOverlappedResult(t.h, &ov, &n, true)
+		windows.GetOverlappedResult(t.h, ov, &n, true)
 		return 0, errors.New("HID transfer timed out")
 	}
 	var n uint32
-	if err := windows.GetOverlappedResult(t.h, &ov, &n, false); err != nil {
-		return n, err
+	if err := windows.GetOverlappedResult(t.h, ov, &n, false); err != nil {
+		return n, wrapGone("HID", err)
 	}
 	return n, nil
 }
@@ -143,9 +159,13 @@ func (t *hidTransport) Write(ep byte, data []byte, timeout time.Duration) (int, 
 	if t.out <= 0 {
 		return 0, errors.New("device has no output report")
 	}
-	buf := make([]byte, t.out)
+	if len(t.wbuf) != t.out {
+		t.wbuf = make([]byte, t.out)
+	}
+	buf := t.wbuf
+	clear(buf)
 	copy(buf, data)
-	n, err := t.overlapped(t.wrEvent, func(ov *windows.Overlapped) error {
+	n, err := t.overlapped(t.wrOv, t.wrEvent, func(ov *windows.Overlapped) error {
 		var done uint32
 		return windows.WriteFile(t.h, buf, &done, ov)
 	}, timeout)
@@ -161,7 +181,10 @@ func (t *hidTransport) WriteReports(id byte, data []byte, timeout time.Duration)
 	if size <= 0 {
 		return errors.New("device has no output report")
 	}
-	pk := make([]byte, t.out)
+	if len(t.pk) != t.out {
+		t.pk = make([]byte, t.out)
+	}
+	pk := t.pk
 	for off := 0; off < len(data); off += size {
 		end := min(off+size, len(data))
 		clear(pk)
@@ -185,7 +208,7 @@ func (t *hidTransport) Read(ep byte, n int, timeout time.Duration) ([]byte, erro
 		return nil, errors.New("device has no input report")
 	}
 	buf := make([]byte, t.in)
-	got, err := t.overlapped(t.rdEvent, func(ov *windows.Overlapped) error {
+	got, err := t.overlapped(t.rdOv, t.rdEvent, func(ov *windows.Overlapped) error {
 		var done uint32
 		return windows.ReadFile(t.h, buf, &done, ov)
 	}, timeout)

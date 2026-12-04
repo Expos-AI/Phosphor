@@ -91,29 +91,39 @@ func (f *Fonts) scan(dir string) {
 			continue
 		}
 		p := filepath.Join(dir, e.Name())
-		data, err := os.ReadFile(p)
-		if err != nil {
-			continue
-		}
-		var ft *sfnt.Font
-		if ext == ".ttc" {
-			if c, err := sfnt.ParseCollection(data); err == nil && c.NumFonts() > 0 {
-				ft, _ = c.Font(0)
+		if name := fontName(p, ext); name != "" {
+			if _, dup := f.files[name]; !dup {
+				f.files[name] = p
 			}
-		} else {
-			ft, _ = sfnt.Parse(data)
-		}
-		if ft == nil {
-			continue
-		}
-		name, err := ft.Name(nil, sfnt.NameIDFull)
-		if err != nil || name == "" {
-			continue
-		}
-		if _, dup := f.files[name]; !dup {
-			f.files[name] = p
 		}
 	}
+}
+
+// fontName reads just the name table of a font file. Reading whole files
+// here meant loading all of C:\Windows\Fonts (often hundreds of MB) into
+// memory at every start, just to list names.
+func fontName(path, ext string) string {
+	fh, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer fh.Close()
+	var ft *sfnt.Font
+	if ext == ".ttc" {
+		if c, err := sfnt.ParseCollectionReaderAt(fh); err == nil && c.NumFonts() > 0 {
+			ft, _ = c.Font(0)
+		}
+	} else {
+		ft, _ = sfnt.ParseReaderAt(fh)
+	}
+	if ft == nil {
+		return ""
+	}
+	name, err := ft.Name(nil, sfnt.NameIDFull)
+	if err != nil {
+		return ""
+	}
+	return name
 }
 
 // Names lists every available font, built-ins first.

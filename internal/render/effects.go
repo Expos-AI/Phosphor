@@ -1,7 +1,6 @@
 package render
 
 import (
-	"fmt"
 	"image"
 	"image/color"
 	"image/draw"
@@ -110,8 +109,8 @@ func lutAt(l *[256]color.NRGBA, t, shift float64, animated bool) color.NRGBA {
 
 // linearGrad builds an image covering rect with a gradient along angle
 // (degrees, 0 = left→right, 90 = top→bottom, 270 = bottom→top).
-func linearGrad(rect image.Rectangle, stops []color.NRGBA, angle, shift float64, animated bool) *image.RGBA {
-	img := image.NewRGBA(rect)
+func linearGrad(ar *arena, rect image.Rectangle, stops []color.NRGBA, angle, shift float64, animated bool) *image.RGBA {
+	img := ar.rgba(rect)
 	w, h := rect.Dx(), rect.Dy()
 	if w == 0 || h == 0 {
 		return img
@@ -157,48 +156,67 @@ func linearGrad(rect image.Rectangle, stops []color.NRGBA, angle, shift float64,
 	return img
 }
 
-// conic angle tables are cached: atan2 per pixel is the expensive part, the
-// colours are a cheap table lookup every frame.
+// conic angle tables are cached per geometry (rectangle and centre): atan2
+// per pixel is the expensive part. The start angle is applied per frame with
+// plain arithmetic, so a rotating ring (or the boot animation) reuses one
+// table instead of building, and caching, a new one every frame.
+type conicKey struct {
+	r      image.Rectangle
+	cx, cy float64
+}
+
 var conicCache = struct {
 	sync.Mutex
-	m map[string][]float32
-}{m: map[string][]float32{}}
+	m map[conicKey][]float32
+}{m: map[conicKey][]float32{}}
 
 // conicGrad builds an angular gradient around (cx,cy): t runs 0→1 from
 // start over sweep degrees (clockwise, 0 = 12 o'clock).
-func conicGrad(rect image.Rectangle, cx, cy, start, sweep float64, stops []color.NRGBA, shift float64, animated bool) *image.RGBA {
-	img := image.NewRGBA(rect)
+func conicGrad(ar *arena, rect image.Rectangle, cx, cy, start, sweep float64, stops []color.NRGBA, shift float64, animated bool) *image.RGBA {
+	img := ar.rgba(rect)
 	if sweep == 0 {
 		sweep = 360
 	}
-	key := fmt.Sprint(rect, cx, cy, start, sweep, animated)
+	key := conicKey{rect, cx, cy}
 	conicCache.Lock()
-	ts, ok := conicCache.m[key]
+	angs, ok := conicCache.m[key]
 	if !ok {
-		ts = make([]float32, rect.Dx()*rect.Dy())
+		angs = make([]float32, rect.Dx()*rect.Dy())
 		i := 0
 		for y := rect.Min.Y; y < rect.Max.Y; y++ {
 			for x := rect.Min.X; x < rect.Max.X; x++ {
 				ang := math.Atan2(float64(x)+0.5-cx, -(float64(y)+0.5-cy)) * 180 / math.Pi
-				d := math.Mod(ang-start+720, 360)
-				t := d / sweep
-				if !animated && t > 1 {
-					if d-sweep < 360-d {
-						t = 1
-					} else {
-						t = 0
-					}
+				if ang < 0 {
+					ang += 360
 				}
-				ts[i] = float32(t)
+				angs[i] = float32(ang)
 				i++
 			}
 		}
-		if len(conicCache.m) > 64 {
-			conicCache.m = map[string][]float32{}
+		if len(conicCache.m) >= 16 { // a theme has a handful of rings
+			clear(conicCache.m)
 		}
-		conicCache.m[key] = ts
+		conicCache.m[key] = angs
 	}
 	conicCache.Unlock()
+	st := float32(math.Mod(math.Mod(start, 360)+360, 360))
+	sw := float32(sweep)
+	ts := ar.floats(len(angs))
+	for i, a := range angs {
+		d := a - st
+		if d < 0 {
+			d += 360
+		}
+		t := d / sw
+		if !animated && t > 1 {
+			if d-sw < 360-d {
+				t = 1
+			} else {
+				t = 0
+			}
+		}
+		ts[i] = t
+	}
 	l := lut(stops)
 	i := 0
 	for y := 0; y < rect.Dy(); y++ {
@@ -214,7 +232,7 @@ func conicGrad(rect image.Rectangle, cx, cy, start, sweep float64, stops []color
 }
 
 // boxBlur blurs img in place (three box passes ≈ gaussian).
-func boxBlur(img *image.RGBA, radius int) {
+func boxBlur(ar *arena, img *image.RGBA, radius int) {
 	if radius < 1 {
 		return
 	}
@@ -222,7 +240,7 @@ func boxBlur(img *image.RGBA, radius int) {
 	if w == 0 || h == 0 {
 		return
 	}
-	tmp := make([]uint8, len(img.Pix))
+	tmp := ar.bytes(len(img.Pix))
 	for pass := 0; pass < 3; pass++ {
 		blurDir(img.Pix, tmp, w, h, img.Stride, radius, true)
 		blurDir(tmp, img.Pix, w, h, img.Stride, radius, false)
@@ -270,13 +288,13 @@ func blurDir(src, dst []uint8, w, h, stride, r int, horiz bool) {
 
 // withGlow draws via fn into a transparent layer covering box, then lays a
 // blurred, brightened copy (the neon bloom) and the sharp layer onto dst.
-func withGlow(dst *image.RGBA, box image.Rectangle, radius float64, fn func(layer *image.RGBA)) {
+func withGlow(ar *arena, dst *image.RGBA, box image.Rectangle, radius float64, fn func(layer *image.RGBA)) {
 	rad := int(math.Max(1, radius))
 	box = box.Inset(-3 * rad).Intersect(dst.Bounds())
 	if box.Empty() {
 		return
 	}
-	layer := image.NewRGBA(box)
+	layer := ar.rgba(box)
 	fn(layer)
 	var glow *image.RGBA
 	if rad >= 3 {
@@ -285,15 +303,15 @@ func withGlow(dst *image.RGBA, box image.Rectangle, radius float64, fn func(laye
 		if rad >= 6 {
 			k = 4
 		}
-		small := image.NewRGBA(image.Rect(0, 0, (box.Dx()+k-1)/k, (box.Dy()+k-1)/k))
+		small := ar.rgba(image.Rect(0, 0, (box.Dx()+k-1)/k, (box.Dy()+k-1)/k))
 		xdraw.ApproxBiLinear.Scale(small, small.Bounds(), layer, box, xdraw.Src, nil)
-		boxBlur(small, max(1, (rad+k-1)/k))
-		glow = image.NewRGBA(box)
+		boxBlur(ar, small, max(1, (rad+k-1)/k))
+		glow = ar.rgba(box)
 		xdraw.ApproxBiLinear.Scale(glow, box, small, small.Bounds(), xdraw.Src, nil)
 	} else {
-		glow = image.NewRGBA(box)
+		glow = ar.rgba(box)
 		copy(glow.Pix, layer.Pix)
-		boxBlur(glow, rad)
+		boxBlur(ar, glow, rad)
 	}
 	for i := range glow.Pix { // brighten the bloom (premultiplied, so scale all channels)
 		v := uint32(glow.Pix[i]) * 3 / 2
@@ -308,17 +326,17 @@ func withGlow(dst *image.RGBA, box image.Rectangle, radius float64, fn func(laye
 
 // sunLayer draws a synthwave sun: a vertically graded disc with horizontal
 // bands cut out of its lower half.
-func sunLayer(dst *image.RGBA, cx, cy, d float64, stops []color.NRGBA, bands int, shift float64) {
+func sunLayer(ar *arena, dst *image.RGBA, cx, cy, d float64, stops []color.NRGBA, bands int, shift float64) {
 	r := d / 2
 	box := image.Rect(int(cx-r-1), int(cy-r-1), int(cx+r+2), int(cy+r+2)).Intersect(dst.Bounds())
 	if box.Empty() {
 		return
 	}
-	layer := image.NewRGBA(box)
-	p := newPainter(layer)
+	layer := ar.rgba(box)
+	p := newPainter(ar, layer)
 	p.begin()
 	p.circle(cx, cy, r)
-	p.fillSrc(linearGrad(box, stops, 90, 0, false))
+	p.fillSrc(linearGrad(ar, box, stops, 90, 0, false))
 	if bands > 0 {
 		top := cy + r*0.05
 		span := cy + r - top
@@ -342,7 +360,7 @@ func sunLayer(dst *image.RGBA, cx, cy, d float64, stops []color.NRGBA, bands int
 }
 
 // gridLayer draws a scrolling perspective floor inside rect.
-func gridLayer(dst *image.RGBA, rect image.Rectangle, col color.NRGBA, lines int, thick float64, shift float64) {
+func gridLayer(ar *arena, dst *image.RGBA, rect image.Rectangle, col color.NRGBA, lines int, thick float64, shift float64) {
 	rect = rect.Intersect(dst.Bounds())
 	if rect.Empty() {
 		return
@@ -350,8 +368,8 @@ func gridLayer(dst *image.RGBA, rect image.Rectangle, col color.NRGBA, lines int
 	if lines < 2 {
 		lines = 10
 	}
-	layer := image.NewRGBA(rect)
-	p := newPainter(layer)
+	layer := ar.rgba(rect)
+	p := newPainter(ar, layer)
 	x0, y0 := float64(rect.Min.X), float64(rect.Min.Y)
 	w, h := float64(rect.Dx()), float64(rect.Dy())
 	cx := x0 + w/2

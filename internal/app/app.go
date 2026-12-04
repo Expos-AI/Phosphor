@@ -2,6 +2,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"image"
@@ -11,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Expos-AI/phosphor/internal/logx"
@@ -19,7 +21,7 @@ import (
 	"github.com/Expos-AI/phosphor/internal/sensors"
 )
 
-const Version = "1.4.4"
+const Version = "1.5.0"
 
 // Platform is the OS-specific glue the app needs.
 type Platform interface {
@@ -46,7 +48,6 @@ type App struct {
 
 	mu         sync.Mutex
 	themes     map[string]*render.Theme
-	preview    *image.RGBA
 	carIdx     int
 	carSince   time.Time
 	shownName  string
@@ -61,7 +62,31 @@ type App struct {
 	ffAt   time.Time
 
 	blocking  string // vendor app holding the screen, if any
+	suspects  string // RGB suites running that might hold the screen
 	lastCrash string // trace from a crash in the previous run ("" = none)
+
+	// Power and session state, set from the Windows message loop.
+	displayOff bool // monitors are off (or Modern Standby)
+	locked     bool // the session is locked
+	suspending bool // the PC is about to sleep
+	suspendAt  time.Time
+	previewAt  time.Time // when the UI last asked for the preview
+	previewBuf *image.RGBA
+
+	loopStats LoopStats
+	wakes     atomic.Uint64 // counts Wake calls: any change the loop must draw
+}
+
+// LoopStats describe the render loop, for Diagnostics.
+type LoopStats struct {
+	Frames    uint64  `json:"frames"`    // frames drawn since start
+	Skipped   uint64  `json:"skipped"`   // frames not drawn because nothing changed
+	LastMs    float64 `json:"lastMs"`    // draw + encode time of the last frame
+	AvgMs     float64 `json:"avgMs"`     // moving average
+	MaxMs     float64 `json:"maxMs"`     // worst since start
+	TargetFPS int     `json:"targetFps"` // rate the loop is aiming for now
+	Mode      string  `json:"mode"`      // "normal", "locked (1 fps)", "screen off", ...
+	PayloadKB float64 `json:"payloadKb"` // last encoded frame size
 }
 
 // SetLastCrash records that the previous run crashed.
@@ -96,6 +121,7 @@ func New(dataDir string, link *panel.Link, hub *sensors.Hub, fonts *render.Fonts
 	}
 	a.applyLinkOptions(a.cfg.Get())
 	link.SetBlocked(a.blocker)
+	link.SetSuspects(a.Suspects)
 	link.OnConnect(func(p panel.Profile) {
 		a.mu.Lock()
 		// Play the boot animation on the first connect, not on every quick
@@ -138,6 +164,7 @@ func (a *App) PlaySplash() {
 
 // Wake makes the render loop draw a frame now.
 func (a *App) Wake() {
+	a.wakes.Add(1)
 	select {
 	case a.wake <- struct{}{}:
 	default:
@@ -401,6 +428,7 @@ func (a *App) renderCtx(cfg Config) render.Context {
 		VideoFPS:   cfg.VideoFPS,
 		FFmpeg:     a.ffmpeg(cfg.FFmpegPath),
 		Clock:      cfg.ClockFormat,
+		NoSmooth:   !cfg.SmoothValues,
 	}
 }
 
@@ -443,8 +471,89 @@ func (a *App) Boxes(t *render.Theme) []render.Box {
 	return a.Renderer.Boxes(t, a.renderCtx(a.Config()))
 }
 
-// Preview returns the latest frame as the user sees it (before wire rotation).
-func (a *App) Preview() *image.RGBA { a.mu.Lock(); defer a.mu.Unlock(); return a.preview }
+// Preview returns a copy of the latest frame as the user sees it (before
+// wire rotation). While nobody asks for it (UI closed) the loop stops
+// keeping it up to date.
+func (a *App) Preview() *image.RGBA {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	stale := time.Since(a.previewAt) > 3*time.Second
+	a.previewAt = time.Now()
+	if stale {
+		a.Wake() // the copy below may be old; the next frame refreshes it
+	}
+	if a.previewBuf == nil {
+		return nil
+	}
+	return cloneRGBA(a.previewBuf)
+}
+
+// previewWanted reports whether the UI has looked at the preview recently.
+func (a *App) previewWanted() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return time.Since(a.previewAt) < 3*time.Second
+}
+
+// SetDisplayOff records whether Windows turned the monitors off (also what
+// Modern Standby looks like from here).
+func (a *App) SetDisplayOff(off bool) {
+	a.mu.Lock()
+	changed := a.displayOff != off
+	a.displayOff = off
+	a.mu.Unlock()
+	if changed {
+		logx.Info("display %s", map[bool]string{true: "off: blanking the cooler screen", false: "on: resuming"}[off && a.Config().ScreenOffWithDisplay])
+		a.Wake()
+	}
+}
+
+// SetLocked records whether the session is locked. Locked, the screen keeps
+// showing the theme but at 1 frame per second.
+func (a *App) SetLocked(locked bool) {
+	a.mu.Lock()
+	a.locked = locked
+	a.mu.Unlock()
+	a.Wake()
+}
+
+// BlankForSleep draws a black frame and waits (up to timeout) until the
+// screen has received it, so the cooler doesn't sit on a frozen frame while
+// the PC sleeps. Resume clears it.
+func (a *App) BlankForSleep(timeout time.Duration) {
+	if !a.Config().ScreenOffWithDisplay {
+		return
+	}
+	before := a.Link.Stats().FramesSent
+	a.mu.Lock()
+	a.suspending, a.suspendAt = true, time.Now()
+	a.mu.Unlock()
+	if _, _, connected := a.Link.Profile(); !connected {
+		return
+	}
+	a.Wake()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if a.Link.Stats().FramesSent > before+1 {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// Resumed clears the sleep blanking.
+func (a *App) Resumed() {
+	a.mu.Lock()
+	a.suspending = false
+	a.mu.Unlock()
+	a.Wake()
+}
+
+// Stats returns the render loop numbers.
+func (a *App) LoopStats() LoopStats { a.mu.Lock(); defer a.mu.Unlock(); return a.loopStats }
+
+// Suspects names RGB programs that are running and might hold the screen.
+func (a *App) Suspects() string { a.mu.Lock(); defer a.mu.Unlock(); return a.suspects }
 
 // effectiveBrightness applies night mode.
 func effectiveBrightness(c Config, now time.Time) int {
@@ -503,8 +612,13 @@ func (a *App) watchConflicts(ctx context.Context) {
 				}
 			}
 		}
+		var sus []string
+		if rp, ok := a.Plat.(interface{ RGBSoftware() []string }); ok {
+			sus = rp.RGBSoftware()
+		}
 		a.mu.Lock()
 		a.blocking = strings.Join(names, ", ")
+		a.suspects = strings.Join(sus, ", ")
 		a.mu.Unlock()
 		select {
 		case <-ctx.Done():
@@ -512,6 +626,54 @@ func (a *App) watchConflicts(ctx context.Context) {
 		case <-t.C:
 		}
 	}
+}
+
+// frameBufs are the render loop's reusable buffers. Steady-state streaming
+// draws, rotates, encodes and hands off frames without allocating new
+// images; only transitions and the boot animation allocate, and only while
+// they play.
+type frameBufs struct {
+	canvas, last, trans, vivid, wire *image.RGBA
+	payload                          []byte
+	jpeg                             bytes.Buffer
+}
+
+// ensure returns img if it is w x h, else a new w x h image.
+func ensure(img *image.RGBA, w, h int) *image.RGBA {
+	if img != nil && img.Rect.Dx() == w && img.Rect.Dy() == h {
+		return img
+	}
+	return image.NewRGBA(image.Rect(0, 0, w, h))
+}
+
+// copyInto copies src into dst (reallocated if the size differs).
+func copyInto(dst, src *image.RGBA) *image.RGBA {
+	dst = ensure(dst, src.Rect.Dx(), src.Rect.Dy())
+	if src.Stride == dst.Stride {
+		copy(dst.Pix, src.Pix)
+		return dst
+	}
+	w := src.Rect.Dx() * 4
+	for y := 0; y < src.Rect.Dy(); y++ {
+		copy(dst.Pix[y*dst.Stride:y*dst.Stride+w], src.Pix[y*src.Stride:y*src.Stride+w])
+	}
+	return dst
+}
+
+// encode turns img into the panel's wire format, reusing fb's buffers.
+func (fb *frameBufs) encode(img *image.RGBA, prof panel.Profile, quality int) ([]byte, error) {
+	switch prof.Format {
+	case panel.FormatJPEG:
+		fb.jpeg.Reset()
+		return render.EncodeJPEGInto(&fb.jpeg, img, quality, panel.MaxFrameBytes)
+	case panel.FormatRGBX:
+		fb.payload = render.EncodeRGBXInto(fb.payload, img)
+	case panel.FormatQ565:
+		fb.payload = render.EncodeQ565Into(fb.payload, img)
+	default:
+		fb.payload = render.EncodeRGB565Into(fb.payload, img, prof.BigEndian)
+	}
+	return fb.payload, nil
 }
 
 func (a *App) Run(ctx context.Context) {
@@ -522,9 +684,26 @@ func (a *App) Run(ctx context.Context) {
 	defer timer.Stop()
 	lastErr := ""
 	var lastTheme string
-	var lastFrame, transFrom *image.RGBA
+	var fb frameBufs
+	var transFrom *image.RGBA
+	var haveLast bool
 	var transAt time.Time
 	const transDur = 750 * time.Millisecond
+	blankGen := uint64(0) // connection generation the black frame was sent for
+	blanked := false
+	// When nothing on the screen can have changed (same theme, no new sensor
+	// values, same second, no settings change, nothing animating), the frame
+	// is not redrawn at all: a static theme costs about one draw per second
+	// whatever the refresh rate is set to.
+	type frameKey struct {
+		theme         string
+		sensors, wake uint64
+		sec           int64
+		gen           uint64
+		w, h          int
+	}
+	var lastKey frameKey
+	lastMoving := true
 	for {
 		select {
 		case <-ctx.Done():
@@ -534,20 +713,81 @@ func (a *App) Run(ctx context.Context) {
 		}
 		start := time.Now()
 		cfg := a.Config()
-		t := a.currentTheme(cfg)
 		prof, gen, connected := a.Link.Profile()
 		if !connected {
 			prof = previewProfile(cfg)
 		}
 		w, h := prof.CanvasSize(cfg.Orientation)
+
+		a.mu.Lock()
+		if a.suspending && time.Since(a.suspendAt) > time.Minute {
+			// Sleep was cancelled (no resume message comes then); don't stay black.
+			a.suspending = false
+		}
+		off := (a.displayOff || a.suspending) && cfg.ScreenOffWithDisplay
+		locked := a.locked
+		a.mu.Unlock()
+
+		// Monitors off, Modern Standby or about to sleep: send one black
+		// frame and stop drawing. The link's keepalive keeps repeating it
+		// (Thermalright controllers fall back to their logo without frames).
+		if off {
+			if !blanked {
+				a.Renderer.Close() // stop video decoding while nobody can see it
+				blanked = true
+			}
+			if connected && blankGen != gen {
+				fb.canvas = ensure(fb.canvas, w, h)
+				clear(fb.canvas.Pix)
+				for i := 3; i < len(fb.canvas.Pix); i += 4 {
+					fb.canvas.Pix[i] = 255 // opaque black
+				}
+				fb.wire = render.RotateInto(fb.wire, fb.canvas, prof.WireAngle(cfg.Orientation))
+				if payload, err := fb.encode(fb.wire, prof, cfg.Quality); err == nil {
+					a.Link.Submit(payload, gen)
+					blankGen = gen
+				}
+			}
+			a.setLoopStats(start, 0, "screen off (monitors asleep)", -1)
+			timer.Reset(5 * time.Second)
+			continue
+		}
+		if blanked {
+			blanked, blankGen = false, 0
+			haveLast, transFrom = false, nil
+		}
+
+		t := a.currentTheme(cfg)
+		a.mu.Lock()
+		splashing := !a.splashAt.IsZero() && (cfg.Splash || a.splashMan)
+		a.mu.Unlock()
+		key := frameKey{t.Name, a.Sensors.Version(), a.wakes.Load(), start.Unix(), gen, w, h}
+		static := !lastMoving && !t.Animated() && transFrom == nil && !splashing && haveLast
+		switch t.Background.Kind {
+		case "gif", "video", "screen":
+			static = false
+		}
+		if static && key == lastKey {
+			fps := cfg.FPS
+			if locked {
+				fps = 1
+			}
+			a.setLoopStats(start, fps, "idle (nothing changed)", -1)
+			timer.Reset(time.Second / time.Duration(fps))
+			continue
+		}
+		lastKey = key
 		rc := a.renderCtx(cfg)
 		rc.Round = prof.Round
-		img := a.Renderer.Render(t, w, h, rc)
+		fb.canvas = ensure(fb.canvas, w, h)
+		a.Renderer.RenderTo(fb.canvas, t, rc)
+		img := fb.canvas
 		moving := a.Renderer.Busy()
 
 		// Theme changes (manual or carousel) play a transition.
-		if t.Name != lastTheme && lastFrame != nil && cfg.Transition != "none" {
-			transFrom, transAt = lastFrame, start
+		if t.Name != lastTheme && haveLast && cfg.Transition != "none" {
+			fb.trans = copyInto(fb.trans, fb.last)
+			transFrom, transAt = fb.trans, start
 		}
 		lastTheme = t.Name
 		if transFrom != nil {
@@ -576,37 +816,33 @@ func (a *App) Run(ctx context.Context) {
 				moving = true
 			}
 		}
-		lastFrame = img
+		fb.last = copyInto(fb.last, img)
+		haveLast = true
 		if cfg.Vivid > 0 {
-			img = cloneRGBA(img)
-			render.Vivid(img, cfg.Vivid)
+			fb.vivid = copyInto(fb.vivid, img)
+			render.Vivid(fb.vivid, cfg.Vivid)
+			img = fb.vivid
 		}
-		a.mu.Lock()
-		a.preview = img
-		a.mu.Unlock()
+		wanted := a.previewWanted()
+		if wanted || !connected {
+			a.mu.Lock()
+			a.previewBuf = copyInto(a.previewBuf, img)
+			a.mu.Unlock()
+		}
 
+		payloadKB := 0.0
 		if connected {
-			out := render.Rotate(cloneRGBA(img), prof.WireAngle(cfg.Orientation))
-			render.Brightness(out, effectiveBrightness(cfg, start))
-			var payload []byte
-			var err error
-			switch prof.Format {
-			case panel.FormatJPEG:
-				payload, err = render.EncodeJPEG(out, cfg.Quality, panel.MaxFrameBytes)
-			case panel.FormatRGBX:
-				payload = render.EncodeRGBX(out)
-			case panel.FormatQ565:
-				payload = render.EncodeQ565(out)
-			default:
-				payload = render.EncodeRGB565(out, prof.BigEndian)
-			}
+			fb.wire = render.RotateInto(fb.wire, img, prof.WireAngle(cfg.Orientation))
+			render.Brightness(fb.wire, effectiveBrightness(cfg, start))
+			payload, err := fb.encode(fb.wire, prof, cfg.Quality)
 			if err != nil {
 				if e := err.Error(); e != lastErr {
 					logx.Error("encode: %v", err)
 					lastErr = e
 				}
 			} else {
-				a.Link.Submit(payload, gen)
+				a.Link.Submit(payload, gen) // copies; fb's buffers are free again
+				payloadKB = float64(len(payload)) / 1024
 			}
 		}
 
@@ -621,12 +857,45 @@ func (a *App) Run(ctx context.Context) {
 		if moving { // easing values, alerts pulsing, transitions, splash
 			fps = max(fps, min(cfg.VideoFPS, 24))
 		}
+		mode := "normal"
+		switch {
+		case locked:
+			// Locked: keep showing the theme, at 1 frame per second.
+			fps, mode = 1, "locked (1 fps)"
+		case !connected && !wanted:
+			// No screen and no window open: nothing to show, idle along.
+			fps, mode = 1, "idle (no screen, window closed)"
+		}
+		lastMoving = moving
+		a.setLoopStats(start, fps, mode, payloadKB)
 		next := time.Second/time.Duration(fps) - time.Since(start)
 		if next < 5*time.Millisecond {
 			next = 5 * time.Millisecond
 		}
 		timer.Reset(next)
 	}
+}
+
+func (a *App) setLoopStats(start time.Time, fps int, mode string, kb float64) {
+	ms := float64(time.Since(start).Microseconds()) / 1000
+	a.mu.Lock()
+	s := &a.loopStats
+	s.TargetFPS, s.Mode = fps, mode
+	if kb < 0 { // frame skipped: nothing was drawn
+		s.Skipped++
+		a.mu.Unlock()
+		return
+	}
+	s.Frames++
+	s.LastMs = ms
+	if s.AvgMs == 0 {
+		s.AvgMs = ms
+	} else {
+		s.AvgMs = s.AvgMs*0.95 + ms*0.05
+	}
+	s.MaxMs = max(s.MaxMs, ms)
+	s.PayloadKB = kb
+	a.mu.Unlock()
 }
 
 func cloneRGBA(src *image.RGBA) *image.RGBA {

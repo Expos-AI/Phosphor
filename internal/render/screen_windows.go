@@ -41,13 +41,17 @@ type bitmapInfoHeader struct {
 
 func init() { ScreenCapture = captureScreen }
 
-// captureScreen copies a region of the virtual desktop. W/H of 0 means the
-// whole primary screen.
-func captureScreen(r Rect) (image.Image, error) {
+// captureScreen copies a region of the virtual desktop into dst (reused if
+// the size matches). W/H of 0 means the whole primary screen. Every GDI
+// object is released before returning.
+func captureScreen(r Rect, dst *image.RGBA) (*image.RGBA, error) {
 	if r.W <= 0 || r.H <= 0 {
 		w, _, _ := procGetSystemMetrics.Call(0) // SM_CXSCREEN
 		h, _, _ := procGetSystemMetrics.Call(1) // SM_CYSCREEN
 		r = Rect{0, 0, int(w), int(h)}
+	}
+	if r.W > 8192 || r.H > 8192 || r.W <= 0 || r.H <= 0 {
+		return nil, fmt.Errorf("capture area %dx%d is out of range", r.W, r.H)
 	}
 	screen, _, _ := procGetDC.Call(0)
 	if screen == 0 {
@@ -70,7 +74,10 @@ func captureScreen(r Rect) (image.Image, error) {
 	}
 	hdr := bitmapInfoHeader{Width: int32(r.W), Height: -int32(r.H), Planes: 1, BitCount: 32}
 	hdr.Size = uint32(unsafe.Sizeof(hdr))
-	img := image.NewRGBA(image.Rect(0, 0, r.W, r.H))
+	img := dst
+	if img == nil || img.Rect.Dx() != r.W || img.Rect.Dy() != r.H {
+		img = image.NewRGBA(image.Rect(0, 0, r.W, r.H))
+	}
 	lines, _, _ := procGetDIBits.Call(mem, bmp, 0, uintptr(r.H), uintptr(unsafe.Pointer(&img.Pix[0])), uintptr(unsafe.Pointer(&hdr)), 0)
 	if lines == 0 {
 		return nil, fmt.Errorf("GetDIBits failed")

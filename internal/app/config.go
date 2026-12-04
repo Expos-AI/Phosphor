@@ -9,17 +9,18 @@ import (
 
 // Config is everything the user can set. Saved as config.json.
 type Config struct {
-	ActiveTheme string `json:"activeTheme"`
-	Orientation int    `json:"orientation"` // 0 / 90 / 180 / 270, as the user sees it
-	Brightness  int    `json:"brightness"`  // 1..100
-	FPS         int    `json:"fps"`         // render rate for sensor themes
-	VideoFPS    int    `json:"videoFps"`    // render rate when the background moves
-	Quality     int    `json:"quality"`     // JPEG quality
-	Fahrenheit  bool   `json:"fahrenheit"`
-	Vivid       int    `json:"vivid"`       // 0..100 mid-tone + colour boost
-	Transition  string `json:"transition"`  // theme-change effect
-	ClockFormat string `json:"clockFormat"` // "24h", "12h" or "12h-ampm"
-	Splash      bool   `json:"splash"`      // boot animation when the panel connects
+	ActiveTheme  string `json:"activeTheme"`
+	Orientation  int    `json:"orientation"` // 0 / 90 / 180 / 270, as the user sees it
+	Brightness   int    `json:"brightness"`  // 1..100
+	FPS          int    `json:"fps"`         // render rate for sensor themes
+	VideoFPS     int    `json:"videoFps"`    // render rate when the background moves
+	Quality      int    `json:"quality"`     // JPEG quality
+	Fahrenheit   bool   `json:"fahrenheit"`
+	Vivid        int    `json:"vivid"`        // 0..100 mid-tone + colour boost
+	Transition   string `json:"transition"`   // theme-change effect
+	ClockFormat  string `json:"clockFormat"`  // "24h", "12h" or "12h-ampm"
+	Splash       bool   `json:"splash"`       // boot animation when the panel connects
+	SmoothValues bool   `json:"smoothValues"` // glide between sensor readings (costs CPU)
 
 	Carousel        bool     `json:"carousel"`
 	CarouselThemes  []string `json:"carouselThemes"`
@@ -40,6 +41,10 @@ type Config struct {
 	// same screen make it reject commands and drop out.
 	CloseTRCC bool `json:"closeTRCC"`
 
+	// ScreenOffWithDisplay blanks the cooler screen (black frame, rendering
+	// paused) while Windows has the monitors off, and before sleep.
+	ScreenOffWithDisplay bool `json:"screenOffWithDisplay"`
+
 	AllowDeviceReset bool   `json:"allowDeviceReset"`
 	HealthCheck      bool   `json:"healthCheck"`
 	LHMPath          string `json:"lhmPath"`
@@ -51,7 +56,7 @@ func defaultConfig() Config {
 	return Config{
 		ActiveTheme: "Dual Rings", Brightness: 100, FPS: 10, VideoFPS: 24, Quality: 90,
 		CarouselSeconds: 30, NightStart: "23:00", NightEnd: "07:00", NightBrightness: 25,
-		AllowDeviceReset: true, HealthCheck: true, CloseTRCC: true,
+		AllowDeviceReset: true, HealthCheck: true, CloseTRCC: true, ScreenOffWithDisplay: true, SmoothValues: true,
 		Vivid: 30, Transition: "glitch", Splash: true, ClockFormat: "24h",
 	}
 }

@@ -19,6 +19,9 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf16"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
 
 	"github.com/Expos-AI/phosphor/internal/logx"
 )
@@ -59,6 +62,13 @@ try {
   [Console]::Error.WriteLine('FPERR: cannot load ' + $dll + ': ' + $_.Exception.Message)
   exit 3
 }
+# 0.9.5 replaced the old WinRing0 kernel driver (CVE-2020-14979) with PawnIO.
+# Refuse anything older so Phosphor never loads WinRing0.
+$ver = $asm.GetName().Version
+if ($ver -and $ver -lt [Version]'0.9.5') {
+  [Console]::Error.WriteLine('FPERR: LibreHardwareMonitorLib ' + $ver + ' uses the old WinRing0 driver, which has a known security hole. Click "Download & set up sensors" to get the current version.')
+  exit 7
+}
 $fw = ''
 try {
   $tfa = $asm.GetCustomAttributes([Runtime.Versioning.TargetFrameworkAttribute], $false) | Select-Object -First 1
@@ -81,7 +91,10 @@ try {
   exit 5
 }
 $c.IsCpuEnabled = $true; $c.IsGpuEnabled = $true; $c.IsMemoryEnabled = $true
-$c.IsMotherboardEnabled = $true; $c.IsStorageEnabled = $true; $c.IsControllerEnabled = $true; $c.IsNetworkEnabled = $true
+$c.IsMotherboardEnabled = $true; $c.IsStorageEnabled = $true; $c.IsNetworkEnabled = $true
+# The "controllers" group talks to NZXT Kraken and Corsair devices over HID;
+# Phosphor turns it off when it drives one of those screens itself.
+$c.IsControllerEnabled = ($env:FP_LHM_CONTROLLERS -ne '0')
 try { $c.Open() } catch {
   [Console]::Error.WriteLine('FPERR: the sensor library failed to open the hardware: ' + $_.Exception.Message)
   exit 6
@@ -111,6 +124,9 @@ $c.Close()
 // LHM provides temperatures, clocks, power and fan speeds.
 type LHM struct {
 	dllHint func() string
+	// Controllers reports whether LHM may open fan/pump controllers (NZXT,
+	// Corsair, Aquacomputer...). nil means yes. Read when the sidecar starts.
+	Controllers func() bool
 
 	mu      sync.Mutex
 	status  string
@@ -186,14 +202,39 @@ func (l *LHM) setStatus(s string) {
 	l.mu.Unlock()
 }
 
-// FindLHM looks for LibreHardwareMonitorLib.dll in the usual places.
+// FindLHM looks for LibreHardwareMonitorLib.dll: the folder set in
+// Settings, then the copy the one-click setup installed, then copies next to
+// Phosphor or from a LibreHardwareMonitor install. Copies older than 0.9.5
+// are skipped: those load the WinRing0 driver (CVE-2020-14979).
 func FindLHM(hint string) string {
+	p, _ := findLHM(hint)
+	return p
+}
+
+// minLHM is the first LibreHardwareMonitorLib that uses PawnIO instead of
+// WinRing0.
+var minLHM = [3]uint16{0, 9, 5}
+
+// findLHM also returns the newest too-old copy it skipped, for the status line.
+func findLHM(hint string) (string, string) {
 	var cands []string
 	if hint != "" {
 		if filepath.Ext(hint) == "" {
 			hint = filepath.Join(hint, "LibreHardwareMonitorLib.dll")
 		}
 		cands = append(cands, hint)
+	}
+	if v := os.Getenv("APPDATA"); v != "" { // where the one-click setup puts it
+		base := filepath.Join(v, "Phosphor", "lhm")
+		cands = append(cands, filepath.Join(base, "LibreHardwareMonitorLib.dll"))
+		if subs, err := os.ReadDir(base); err == nil {
+			for _, d := range subs {
+				if d.IsDir() {
+					cands = append(cands, filepath.Join(base, d.Name(), "LibreHardwareMonitorLib.dll"))
+				}
+			}
+		}
+		cands = append(cands, filepath.Join(v, "FrostPanel", "lhm", "LibreHardwareMonitorLib.dll")) // pre-rename installs
 	}
 	if exe, err := os.Executable(); err == nil {
 		d := filepath.Dir(exe)
@@ -204,22 +245,56 @@ func FindLHM(hint string) string {
 			cands = append(cands, filepath.Join(v, "LibreHardwareMonitor", "LibreHardwareMonitorLib.dll"))
 		}
 	}
-	if v := os.Getenv("APPDATA"); v != "" { // where the one-click setup puts it
-		base := filepath.Join(v, "Phosphor", "lhm")
-		cands = append(cands, filepath.Join(v, "FrostPanel", "lhm", "LibreHardwareMonitorLib.dll")) // pre-rename installs
-		cands = append(cands, filepath.Join(base, "LibreHardwareMonitorLib.dll"))
-		if subs, err := os.ReadDir(base); err == nil {
-			for _, d := range subs {
-				if d.IsDir() {
-					cands = append(cands, filepath.Join(base, d.Name(), "LibreHardwareMonitorLib.dll"))
-				}
+	tooOld := ""
+	for _, c := range cands {
+		st, err := os.Stat(c)
+		if err != nil || st.IsDir() {
+			continue
+		}
+		if v, ok := fileVersion(c); ok && versionLess(v, minLHM) {
+			logx.Debug("sensors: skipping %s (version %d.%d.%d uses WinRing0)", c, v[0], v[1], v[2])
+			if tooOld == "" {
+				tooOld = c
 			}
+			continue
+		}
+		return c, ""
+	}
+	return "", tooOld
+}
+
+func versionLess(a, b [3]uint16) bool {
+	for i := range a {
+		if a[i] != b[i] {
+			return a[i] < b[i]
 		}
 	}
-	for _, c := range cands {
-		if st, err := os.Stat(c); err == nil && !st.IsDir() {
-			return c
-		}
+	return false
+}
+
+// fileVersion reads a DLL's file version (major, minor, build).
+func fileVersion(path string) ([3]uint16, bool) {
+	var zero [3]uint16
+	size, err := windows.GetFileVersionInfoSize(path, nil)
+	if err != nil || size == 0 {
+		return zero, false
+	}
+	buf := make([]byte, size)
+	if err := windows.GetFileVersionInfo(path, 0, size, unsafe.Pointer(&buf[0])); err != nil {
+		return zero, false
+	}
+	var fi *windows.VS_FIXEDFILEINFO
+	var n uint32
+	if err := windows.VerQueryValue(unsafe.Pointer(&buf[0]), `\`, unsafe.Pointer(&fi), &n); err != nil || fi == nil || n == 0 {
+		return zero, false
+	}
+	return [3]uint16{uint16(fi.FileVersionMS >> 16), uint16(fi.FileVersionMS), uint16(fi.FileVersionLS >> 16)}, true
+}
+
+// LHMVersion reports the file version of the DLL at path ("" if unknown).
+func LHMVersion(path string) string {
+	if v, ok := fileVersion(path); ok {
+		return fmt.Sprintf("%d.%d.%d", v[0], v[1], v[2])
 	}
 	return ""
 }
@@ -242,9 +317,13 @@ func (l *LHM) supervise(ctx context.Context) {
 			}
 			continue
 		}
-		dll := FindLHM(l.dllHint())
+		dll, tooOld := findLHM(l.dllHint())
 		if dll == "" {
-			l.setStatus("LibreHardwareMonitorLib.dll not found, so temperatures, clocks and fan speeds are unavailable (see Settings)")
+			if tooOld != "" {
+				l.setStatus("the LibreHardwareMonitor copy found (" + tooOld + ") is older than 0.9.5 and uses the insecure WinRing0 driver, so Phosphor won't load it. Click \"Download & set up sensors\" in Settings")
+			} else {
+				l.setStatus("LibreHardwareMonitorLib.dll not found, so temperatures, clocks and fan speeds are unavailable (see Settings)")
+			}
 			select {
 			case <-ctx.Done():
 				return
@@ -303,7 +382,11 @@ func (l *LHM) runOnce(ctx context.Context, dll, shell string) error {
 	defer cancel()
 	cmd := exec.CommandContext(cctx, shell, "-NoLogo", "-NoProfile", "-NonInteractive",
 		"-ExecutionPolicy", "Bypass", "-EncodedCommand", encodePS(lhmScript))
-	cmd.Env = append(os.Environ(), "FP_LHM_DLL="+dll)
+	controllers := "1"
+	if l.Controllers != nil && !l.Controllers() {
+		controllers = "0"
+	}
+	cmd.Env = append(os.Environ(), "FP_LHM_DLL="+dll, "FP_LHM_CONTROLLERS="+controllers)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000} // CREATE_NO_WINDOW
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -319,16 +402,33 @@ func (l *LHM) runOnce(ctx context.Context, dll, shell string) error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	defer func() { stdin.Close(); _ = cmd.Wait() }()
+	// Closing stdin lets the script close the library cleanly. If it is
+	// stuck inside a hardware call, kill it after 3 seconds rather than
+	// waiting forever (which would stop sensors until Phosphor restarts).
+	defer func() {
+		stdin.Close()
+		done := make(chan struct{})
+		go func() { _ = cmd.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			cancel()
+			<-done
+		}
+	}()
 
 	lines := make(chan string, 1)
 	go func() {
+		defer close(lines)
 		sc := bufio.NewScanner(stdout)
 		sc.Buffer(make([]byte, 1<<20), 8<<20)
 		for sc.Scan() {
-			lines <- sc.Text()
+			select {
+			case lines <- sc.Text():
+			case <-cctx.Done(): // nobody is reading any more
+				return
+			}
 		}
-		close(lines)
 	}()
 	select {
 	case ln, ok := <-lines:

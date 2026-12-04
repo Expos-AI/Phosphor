@@ -201,3 +201,11 @@ table.sensors { width: 100%; border-collapse: collapse; }
 .grow { flex: 1; }
 
 .row.center { justify-content: center; }
+
+/* diagnostics */
+#tab-diag .card + .card { margin-top: 14px; }
+.diag-checks { display: grid; gap: 8px; }
+.diag-row { display: grid; grid-template-columns: 12px 190px 1fr; gap: 10px; align-items: baseline; font-size: 13px; }
+.diag-row .dot { align-self: center; }
+.diag-row .dot:not(.ok):not(.warn):not(.bad) { background: var(--muted); }
+.diag-nums { display: grid; grid-template-columns: 260px 1fr; gap: 6px 16px; font-size: 13px; }

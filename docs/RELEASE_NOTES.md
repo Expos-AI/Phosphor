@@ -1,3 +1,17 @@
+## Phosphor 1.5.0 (beta)
+
+A reliability and efficiency release: no new themes, a lot less going on under the hood. The full list, file by file, is in [docs/AUDIT.md](https://github.com/Expos-AI/phosphor/blob/main/docs/AUDIT.md).
+
+- **The screen goes black when your monitors turn off**, and before the PC sleeps, then comes back on wake. This also covers Modern Standby laptops and PCs, which never tell apps they're going to sleep. You can turn it off under Settings > Reliability.
+- **Much lighter.** Drawing a frame used to throw away 0.3 to 3.4 MB of memory every time, which kept the garbage collector busy. Frames are now drawn into reused buffers, a theme that isn't changing isn't redrawn at all, and the boot animation no longer leaves ~37 MB behind.
+- **Faster reconnects.** Phosphor now hears about USB devices arriving and leaving, so after a replug or a wake the screen is back in a second or two instead of at the next check.
+- **Plays nicer with RGB software.** If SignalRGB, OpenRGB or another suite has the screen open, Phosphor names it and backs off (up to 30 s between tries) instead of retrying every 3 seconds. It still never repairs a device another program holds.
+- **New Diagnostics tab** with an Export button: other programs that can hold the screen, USB drop-outs, frame write times, USB selective suspend, admin rights, the PawnIO and WinRing0 drivers, and Phosphor's own memory, handles and garbage collection. Nothing is sent anywhere.
+- **NVIDIA GPU readings without admin rights**, straight from the NVIDIA driver, even before LibreHardwareMonitor is set up.
+- **Safer sensors.** Phosphor will no longer load a LibreHardwareMonitor older than 0.9.5 (those use the WinRing0 driver, which has a known security hole), prefers the copy its own setup installed, and a crash inside one sensor source no longer closes the app.
+- **Safer themes.** Theme zips and images are checked before they're unpacked or decoded (sizes, file names, image dimensions), so a broken or malicious theme can't fill your memory or write odd files.
+- No ghost tray icon after signing out.
+
 ## Phosphor 1.4.4 (beta)
 
 - **Fewer drop-outs right after startup.** Some screens briefly drop off USB on their own in the first seconds after a cold boot. Phosphor used to answer that by reinstalling the device, which added another disconnect. Now it recognises a screen that dropped off by itself and just waits a few seconds for it to come back. Repairs only kick in if it keeps happening.

@@ -4,9 +4,13 @@ package sensors
 
 import (
 	"context"
+	"fmt"
+	"runtime/debug"
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/Expos-AI/phosphor/internal/logx"
 )
 
 // Reading is one sensor value.
@@ -34,7 +38,13 @@ type Hub struct {
 	snap      map[string]Reading
 	order     []string
 	interval  time.Duration
+	panics    map[string]string // provider -> last panic, shown as its status
+	version   uint64            // bumps on every tick
 }
+
+// Version changes whenever a new snapshot is published, so callers can tell
+// whether anything could have changed since they last looked.
+func (h *Hub) Version() uint64 { h.mu.RLock(); defer h.mu.RUnlock(); return h.version }
 
 func NewHub(interval time.Duration, ps ...Provider) *Hub {
 	return &Hub{providers: ps, snap: map[string]Reading{}, interval: interval}
@@ -57,9 +67,9 @@ func (h *Hub) Run(ctx context.Context) {
 }
 
 func (h *Hub) tick() {
-	next := map[string]Reading{}
+	next := make(map[string]Reading, len(h.snap))
 	for _, p := range h.providers {
-		for _, r := range p.Poll() {
+		for _, r := range h.poll(p) {
 			next[r.Key] = r
 		}
 	}
@@ -76,7 +86,30 @@ func (h *Hub) tick() {
 	})
 	h.mu.Lock()
 	h.snap, h.order = next, keys
+	h.version++
 	h.mu.Unlock()
+}
+
+// poll calls one provider, containing a panic so a bug in one sensor source
+// can't take down the app (and the screen with it).
+func (h *Hub) poll(p Provider) (out []Reading) {
+	defer func() {
+		if r := recover(); r != nil {
+			msg := fmt.Sprint(r)
+			h.mu.Lock()
+			first := h.panics[p.Name()] == ""
+			if h.panics == nil {
+				h.panics = map[string]string{}
+			}
+			h.panics[p.Name()] = msg
+			h.mu.Unlock()
+			if first {
+				logx.Error("sensors: %s crashed and was skipped: %s\n%s", p.Name(), msg, debug.Stack())
+			}
+			out = nil
+		}
+	}()
+	return p.Poll()
 }
 
 var groups = []string{"CPU", "GPU", "Memory", "Storage", "Network", "Fans", "Motherboard", "Other"}
@@ -112,7 +145,13 @@ func (h *Hub) All() []Reading {
 // Statuses reports each provider's health line.
 func (h *Hub) Statuses() map[string]string {
 	m := map[string]string{}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
 	for _, p := range h.providers {
+		if e := h.panics[p.Name()]; e != "" {
+			m[p.Name()] = "error: " + e
+			continue
+		}
 		m[p.Name()] = p.Status()
 	}
 	return m

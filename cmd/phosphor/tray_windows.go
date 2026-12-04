@@ -4,6 +4,8 @@ package main
 
 import (
 	"runtime"
+	"sync"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -37,7 +39,40 @@ var (
 	pSetDpiAwarenessCtx  = user32.NewProc("SetProcessDpiAwarenessContext")
 	pShellNotifyIcon     = shell32.NewProc("Shell_NotifyIconW")
 	pGetModuleHandle     = kernel32.NewProc("GetModuleHandleW")
+
+	pRegisterPowerSettingNotification   = user32.NewProc("RegisterPowerSettingNotification")
+	pUnregisterPowerSettingNotification = user32.NewProc("UnregisterPowerSettingNotification")
+	pRegisterDeviceNotification         = user32.NewProc("RegisterDeviceNotificationW")
+	pUnregisterDeviceNotification       = user32.NewProc("UnregisterDeviceNotification")
+	wtsapi32                            = windows.NewLazySystemDLL("wtsapi32.dll")
+	pWTSRegisterSessionNotification     = wtsapi32.NewProc("WTSRegisterSessionNotification")
+	pWTSUnRegisterSessionNotification   = wtsapi32.NewProc("WTSUnRegisterSessionNotification")
 )
+
+// GUID_CONSOLE_DISPLAY_STATE: the console display turned off, on or dimmed.
+// On Modern Standby PCs this is also the only signal before standby.
+var guidConsoleDisplayState = windows.GUID{Data1: 0x6fe69556, Data2: 0x704a, Data3: 0x47a0,
+	Data4: [8]byte{0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47}}
+
+// GUID_DEVINTERFACE_USB_DEVICE
+var guidUSBDevice = windows.GUID{Data1: 0xA5DCBF10, Data2: 0x6530, Data3: 0x11D2,
+	Data4: [8]byte{0x90, 0x1F, 0x00, 0xC0, 0x4F, 0xB9, 0x51, 0xED}}
+
+type powerBroadcastSetting struct {
+	PowerSetting windows.GUID
+	DataLength   uint32
+	Data         [4]byte
+}
+
+type devBroadcastHdr struct {
+	Size, DeviceType, Reserved uint32
+}
+
+type devBroadcastDeviceInterface struct {
+	Size, DeviceType, Reserved uint32
+	ClassGUID                  windows.GUID
+	Name                       [1]uint16
+}
 
 const (
 	wmDestroy        = 0x0002
@@ -45,6 +80,9 @@ const (
 	wmEndSession     = 0x0016
 	wmCommand        = 0x0111
 	wmPowerBroadcast = 0x0218
+	wmDeviceChange   = 0x0219
+	wmWTSSession     = 0x02B1
+	wmQueryEndSess   = 0x0011
 	wmApp            = 0x8000
 	wmTray           = wmApp + 1
 	wmLButtonUp      = 0x0202
@@ -52,6 +90,16 @@ const (
 	wmRButtonUp      = 0x0205
 	pbtResumeAuto    = 0x0012
 	pbtResumeSuspend = 0x0007
+	pbtSuspend       = 0x0004
+	pbtSettingChange = 0x8013
+
+	dbtDevnodesChanged = 0x0007
+	dbtArrival         = 0x8000
+	dbtRemoveComplete  = 0x8004
+	dbtTypeInterface   = 5
+
+	wtsLock   = 0x7
+	wtsUnlock = 0x8
 
 	nimAdd    = 0
 	nimModify = 1
@@ -120,10 +168,24 @@ type Tray struct {
 	OnOpen   func()
 	OnResume func()
 	OnExit   func()
+	// OnSuspend runs synchronously before the PC sleeps (Windows allows
+	// about 2 seconds); OnDisplay reports monitors off (false) / on (true);
+	// OnLock reports the session being locked / unlocked; OnDevice reports
+	// USB arrivals (removed=false) and removals with the interface path, and
+	// "" for "something changed".
+	OnSuspend func()
+	OnDisplay func(on bool)
+	OnLock    func(locked bool)
+	OnDevice  func(path string, removed bool)
 
 	hwnd       windows.HWND
 	icon       windows.Handle
 	taskbarMsg uint32
+	iconMu     sync.Mutex
+	iconShown  bool
+	powerReg   uintptr
+	devReg     uintptr
+	lastResume time.Time
 }
 
 func u16(s string) *uint16 { p, _ := windows.UTF16PtrFromString(s); return p }
@@ -165,7 +227,9 @@ func (t *Tray) Run() {
 	pRegisterClassEx.Call(uintptr(unsafe.Pointer(&wc)))
 	h, _, _ := pCreateWindowEx.Call(0, uintptr(unsafe.Pointer(cls)), uintptr(unsafe.Pointer(u16("Phosphor"))), 0, 0, 0, 0, 0, 0, 0, inst, 0)
 	t.hwnd = windows.HWND(h)
-	pShellNotifyIcon.Call(nimAdd, uintptr(unsafe.Pointer(t.nid())))
+	t.addIcon()
+	t.registerNotifications()
+	defer t.unregisterNotifications()
 
 	var m msg
 	for {
@@ -178,6 +242,52 @@ func (t *Tray) Run() {
 	}
 }
 
+func (t *Tray) addIcon() {
+	t.iconMu.Lock()
+	defer t.iconMu.Unlock()
+	pShellNotifyIcon.Call(nimAdd, uintptr(unsafe.Pointer(t.nid())))
+	t.iconShown = true
+}
+
+// RemoveIcon deletes the notification icon now. Safe from any goroutine and
+// safe to call twice; used on exit, at session end and before a crash, so
+// no "ghost" icon is left behind in the notification area.
+func (t *Tray) RemoveIcon() {
+	t.iconMu.Lock()
+	defer t.iconMu.Unlock()
+	if !t.iconShown || t.hwnd == 0 {
+		return
+	}
+	pShellNotifyIcon.Call(nimDelete, uintptr(unsafe.Pointer(t.nid())))
+	t.iconShown = false
+}
+
+// registerNotifications asks Windows for display on/off, session lock and
+// USB device arrival/removal messages on the tray window.
+func (t *Tray) registerNotifications() {
+	r, _, _ := pRegisterPowerSettingNotification.Call(uintptr(t.hwnd), uintptr(unsafe.Pointer(&guidConsoleDisplayState)), 0 /*DEVICE_NOTIFY_WINDOW_HANDLE*/)
+	t.powerReg = r
+	f := devBroadcastDeviceInterface{DeviceType: dbtTypeInterface, ClassGUID: guidUSBDevice}
+	f.Size = uint32(unsafe.Sizeof(f))
+	r, _, _ = pRegisterDeviceNotification.Call(uintptr(t.hwnd), uintptr(unsafe.Pointer(&f)), 0 /*DEVICE_NOTIFY_WINDOW_HANDLE*/)
+	t.devReg = r
+	if pWTSRegisterSessionNotification.Find() == nil {
+		pWTSRegisterSessionNotification.Call(uintptr(t.hwnd), 0 /*NOTIFY_FOR_THIS_SESSION*/)
+	}
+}
+
+func (t *Tray) unregisterNotifications() {
+	if t.powerReg != 0 {
+		pUnregisterPowerSettingNotification.Call(t.powerReg)
+	}
+	if t.devReg != 0 {
+		pUnregisterDeviceNotification.Call(t.devReg)
+	}
+	if pWTSUnRegisterSessionNotification.Find() == nil {
+		pWTSUnRegisterSessionNotification.Call(uintptr(t.hwnd))
+	}
+}
+
 // Quit removes the icon and stops Run.
 func (t *Tray) Quit() {
 	if t.hwnd != 0 {
@@ -186,6 +296,10 @@ func (t *Tray) Quit() {
 }
 
 func must(r, _ uintptr, _ error) uintptr { return r }
+
+// lparamPtr turns a message's LPARAM into the pointer Windows put there. The
+// memory belongs to Windows and stays valid while the message is handled.
+func lparamPtr(lp uintptr) unsafe.Pointer { return *(*unsafe.Pointer)(unsafe.Pointer(&lp)) }
 
 func (t *Tray) wndProc(hwnd windows.HWND, m uint32, wp, lp uintptr) uintptr {
 	switch {
@@ -200,20 +314,69 @@ func (t *Tray) wndProc(hwnd windows.HWND, m uint32, wp, lp uintptr) uintptr {
 		}
 		return 0
 	case m == t.taskbarMsg && m != 0: // Explorer restarted: re-add the icon
-		pShellNotifyIcon.Call(nimAdd, uintptr(unsafe.Pointer(t.nid())))
+		t.addIcon()
 		return 0
 	case m == wmPowerBroadcast:
-		if (wp == pbtResumeAuto || wp == pbtResumeSuspend) && t.OnResume != nil {
-			go t.OnResume()
+		switch wp {
+		case pbtSuspend:
+			// Must finish before returning: Windows suspends right after.
+			if t.OnSuspend != nil {
+				t.OnSuspend()
+			}
+		case pbtResumeAuto, pbtResumeSuspend:
+			// Windows sends both after a user-initiated wake; act once.
+			if time.Since(t.lastResume) > 10*time.Second && t.OnResume != nil {
+				t.lastResume = time.Now()
+				go t.OnResume()
+			}
+		case pbtSettingChange:
+			if lp != 0 && t.OnDisplay != nil {
+				ps := (*powerBroadcastSetting)(lparamPtr(lp))
+				if ps.PowerSetting == guidConsoleDisplayState && ps.DataLength >= 4 {
+					state := *(*uint32)(unsafe.Pointer(&ps.Data[0])) // 0 off, 1 on, 2 dimmed
+					go t.OnDisplay(state != 0)
+				}
+			}
 		}
 		return 1
+	case m == wmDeviceChange:
+		if t.OnDevice != nil {
+			switch wp {
+			case dbtDevnodesChanged:
+				go t.OnDevice("", false)
+			case dbtArrival, dbtRemoveComplete:
+				if lp != 0 {
+					hdr := (*devBroadcastHdr)(lparamPtr(lp))
+					if hdr.DeviceType == dbtTypeInterface {
+						d := (*devBroadcastDeviceInterface)(lparamPtr(lp))
+						n := (int(d.Size) - int(unsafe.Offsetof(d.Name))) / 2
+						path := ""
+						if n > 0 && n < 4096 {
+							path = windows.UTF16ToString(unsafe.Slice(&d.Name[0], n))
+						}
+						go t.OnDevice(path, wp == dbtRemoveComplete)
+					}
+				}
+			}
+		}
+		return 1
+	case m == wmWTSSession:
+		if t.OnLock != nil && (wp == wtsLock || wp == wtsUnlock) {
+			go t.OnLock(wp == wtsLock)
+		}
+		return 0
 	case m == wmEndSession:
-		if wp != 0 && t.OnExit != nil {
-			t.OnExit()
+		if wp != 0 {
+			// Windows is logging off or shutting down: this process may be
+			// killed as soon as we return, so clean up synchronously.
+			t.RemoveIcon()
+			if t.OnExit != nil {
+				t.OnExit()
+			}
 		}
 		return 0
 	case m == wmClose:
-		pShellNotifyIcon.Call(nimDelete, uintptr(unsafe.Pointer(t.nid())))
+		t.RemoveIcon()
 		pDestroyWindow.Call(uintptr(hwnd))
 		return 0
 	case m == wmDestroy:
