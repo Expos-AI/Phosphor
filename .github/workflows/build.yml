@@ -47,6 +47,7 @@ jobs:
           GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -mod=vendor -trimpath \
             -ldflags "-s -w -H windowsgui" -o dist/Phosphor.exe ./cmd/phosphor
           strings -el dist/Phosphor.exe | grep -A1 -E '^(CompanyName|FileDescription|FileVersion|ProductName)$' || { echo "::error::version info missing"; exit 1; }
+          strings dist/Phosphor.exe | grep -o 'requestedExecutionLevel level="requireAdministrator"' || { echo "::error::manifest doesn't request admin"; exit 1; }
           cp README.md LICENSE THIRD-PARTY-NOTICES.txt dist/
           cd dist
           zip -9 Phosphor-windows-x64.zip Phosphor.exe README.md LICENSE THIRD-PARTY-NOTICES.txt
