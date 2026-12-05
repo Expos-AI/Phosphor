@@ -33,11 +33,21 @@ jobs:
       - name: Test
         run: go test -mod=vendor ./...
 
+      - name: Windows resources (icon, manifest, version info)
+        run: |
+          ver=$(sed -n 's/^const Version = "\(.*\)"/\1/p' internal/app/app.go)
+          echo "version $ver"
+          go run github.com/tc-hib/go-winres@v0.3.3 make --in build/winres.json \
+            --out cmd/phosphor/rsrc --arch amd64 --file-version "$ver.0" --product-version "$ver"
+          ls -l cmd/phosphor/*.syso
+
       - name: Build Windows exe
         run: |
           mkdir -p dist
           GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -mod=vendor -trimpath \
             -ldflags "-s -w -H windowsgui" -o dist/Phosphor.exe ./cmd/phosphor
+          strings -el dist/Phosphor.exe | grep -A1 -E '^(CompanyName|FileDescription|FileVersion|ProductName)$' || { echo "::error::version info missing"; exit 1; }
+          strings dist/Phosphor.exe | grep -o 'requestedExecutionLevel level="requireAdministrator"' || { echo "::error::manifest doesn't request admin"; exit 1; }
           cp README.md LICENSE THIRD-PARTY-NOTICES.txt dist/
           cd dist
           zip -9 Phosphor-windows-x64.zip Phosphor.exe README.md LICENSE THIRD-PARTY-NOTICES.txt

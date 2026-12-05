@@ -4,6 +4,7 @@ package sensors
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -16,6 +17,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf16"
@@ -377,11 +379,67 @@ func encodePS(s string) string {
 	return base64.StdEncoding.EncodeToString(b)
 }
 
+// sidecarArgs runs the sensor script from a readable .ps1 file next to the
+// LibreHardwareMonitor copy. A hidden PowerShell started with
+// -EncodedCommand is exactly what malware does, and Windows Defender's
+// behaviour monitoring flags it; a plain -File with the script on disk is
+// transparent and doesn't trip it. Falls back to the encoded form only if
+// the file can't be written.
+func sidecarArgs() []string {
+	args := []string{"-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass"}
+	if inlineOnly.Load() {
+		return append(args, "-EncodedCommand", encodePS(lhmScript))
+	}
+	if p, err := writeSidecarScript(); err == nil {
+		return append(args, "-File", p)
+	} else {
+		logx.Warn("sensors: could not write the sensor script (%v); starting it inline", err)
+	}
+	return append(args, "-EncodedCommand", encodePS(lhmScript))
+}
+
+// inlineOnly is set once script files turn out to be blocked by policy.
+var inlineOnly atomic.Bool
+
+// blockedByPolicy recognises PowerShell refusing to run a script file.
+func blockedByPolicy(stderr string) bool {
+	s := strings.ToLower(stderr)
+	for _, k := range []string{"running scripts is disabled", "is not digitally signed", "psSecurityException", "unauthorizedaccess", "execution polic"} {
+		if strings.Contains(s, strings.ToLower(k)) {
+			return true
+		}
+	}
+	return false
+}
+
+// writeSidecarScript writes lhmScript to %APPDATA%\Phosphor\lhm\phosphor-sensors.ps1
+// (only when it differs) and returns the path. The file is in the same
+// folder Phosphor already loads LibreHardwareMonitorLib from.
+func writeSidecarScript() (string, error) {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return "", err
+	}
+	dir = filepath.Join(dir, "Phosphor", "lhm")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	p := filepath.Join(dir, "phosphor-sensors.ps1")
+	want := []byte("# Phosphor sensor helper: reads LibreHardwareMonitor and answers Phosphor over stdin/stdout.\r\n# Rewritten by Phosphor on every start; edits are lost.\r\n" +
+		strings.ReplaceAll(strings.TrimLeft(lhmScript, "\n"), "\n", "\r\n"))
+	if have, err := os.ReadFile(p); err == nil && bytes.Equal(have, want) {
+		return p, nil
+	}
+	if err := os.WriteFile(p, want, 0o644); err != nil {
+		return "", err
+	}
+	return p, nil
+}
+
 func (l *LHM) runOnce(ctx context.Context, dll, shell string) error {
 	cctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	cmd := exec.CommandContext(cctx, shell, "-NoLogo", "-NoProfile", "-NonInteractive",
-		"-ExecutionPolicy", "Bypass", "-EncodedCommand", encodePS(lhmScript))
+	cmd := exec.CommandContext(cctx, shell, sidecarArgs()...)
 	controllers := "1"
 	if l.Controllers != nil && !l.Controllers() {
 		controllers = "0"
@@ -433,6 +491,12 @@ func (l *LHM) runOnce(ctx context.Context, dll, shell string) error {
 	select {
 	case ln, ok := <-lines:
 		if !ok || ln != "READY" {
+			if blockedByPolicy(stderr.String()) && !inlineOnly.Swap(true) {
+				// A group policy (common on work PCs) can forbid script files
+				// even with -ExecutionPolicy Bypass; inline commands still run.
+				logx.Warn("sensors: script files are blocked by policy on this PC; starting the sensor helper inline instead")
+				return errKicked // restart right away with the inline form
+			}
 			return fmt.Errorf("sidecar failed to start: %s", cleanPSError(stderr.String()))
 		}
 	case <-time.After(45 * time.Second):
