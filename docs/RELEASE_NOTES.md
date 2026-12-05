@@ -1,3 +1,12 @@
+## Phosphor 1.5.2 (beta)
+
+Fewer false alarms from Windows Defender.
+
+- **The sensor helper no longer looks like malware to Defender.** Phosphor reads temperatures through a small PowerShell script. It used to pass that script as an encoded, hidden command line, which is also a favourite trick of real malware, so Defender's behaviour monitoring could flag or stop Phosphor. The script is now a normal, readable file (`%APPDATA%\Phosphor\lhm\phosphor-sensors.ps1`) run with `-File`. On PCs where a work policy blocks script files, Phosphor falls back to the old way automatically.
+- **Phosphor.exe now has proper file details** (name, publisher, version and description under Properties > Details). Programs without them look more suspicious to antivirus scanners.
+
+If Defender still flags it: Windows Security > Protection history shows the detection name. Please send it in a bug report; you can also restore and allow Phosphor from there.
+
 ## Phosphor 1.5.1 (beta)
 
 A fix release for 1.5.0.
