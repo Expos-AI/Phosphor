@@ -28,6 +28,8 @@ var (
 	procResetPipe     = modWinUSB.NewProc("WinUsb_ResetPipe")
 	procAbortPipe     = modWinUSB.NewProc("WinUsb_AbortPipe")
 	procSetPowerPol   = modWinUSB.NewProc("WinUsb_SetPowerPolicy")
+	procQueryIface    = modWinUSB.NewProc("WinUsb_QueryInterfaceSettings")
+	procQueryPipe     = modWinUSB.NewProc("WinUsb_QueryPipe")
 
 	modCfgMgr          = windows.NewLazySystemDLL("cfgmgr32.dll")
 	procLocateDevNode  = modCfgMgr.NewProc("CM_Locate_DevNodeW")
@@ -283,8 +285,63 @@ func openPath(path string) (*winusbTransport, error) {
 	if r, _, e := procSetPowerPol.Call(wh, autoSuspend, 1, uintptr(unsafe.Pointer(&off))); r == 0 {
 		logx.Debug("winusb: could not turn off selective suspend: %v", e)
 	}
-	logx.Debug("winusb: opened %s", path)
-	return &winusbTransport{file: h, usb: wh, timeouts: map[byte]uint32{}}, nil
+	t := &winusbTransport{file: h, usb: wh, timeouts: map[byte]uint32{}}
+	t.outs, t.ins = queryPipes(wh)
+	logx.Debug("winusb: opened %s (OUT pipes %x, IN pipes %x)", path, t.outs, t.ins)
+	return t, nil
+}
+
+// queryPipes lists the bulk/interrupt endpoints interface 0 really exposes.
+// Drivers pass the endpoint their protocol documents, but some panels put it
+// elsewhere: the Trofeo Vision 9.16 (0416:5408) talks on EP 0x09, not 0x01,
+// and WinUSB answers a pipe that doesn't exist with ERROR_INVALID_PARAMETER.
+func queryPipes(wh uintptr) (outs, ins []byte) {
+	var desc [9]byte // USB_INTERFACE_DESCRIPTOR
+	if r, _, _ := procQueryIface.Call(wh, 0, uintptr(unsafe.Pointer(&desc[0]))); r == 0 {
+		return nil, nil
+	}
+	for i := 0; i < int(desc[4]); i++ { // bNumEndpoints
+		var pi struct { // WINUSB_PIPE_INFORMATION
+			PipeType          int32
+			PipeID            byte
+			MaximumPacketSize uint16
+			Interval          byte
+		}
+		if r, _, _ := procQueryPipe.Call(wh, 0, uintptr(i), uintptr(unsafe.Pointer(&pi))); r == 0 {
+			continue
+		}
+		if pi.PipeID&0x80 != 0 {
+			ins = append(ins, pi.PipeID)
+		} else {
+			outs = append(outs, pi.PipeID)
+		}
+	}
+	return outs, ins
+}
+
+// pipe maps the endpoint a driver asked for onto one the device has: the same
+// one when it exists, otherwise the first endpoint in the same direction.
+func (t *winusbTransport) pipe(ep byte) byte {
+	list := t.outs
+	if ep&0x80 != 0 {
+		list = t.ins
+	}
+	if len(list) == 0 {
+		return ep
+	}
+	for _, p := range list {
+		if p == ep {
+			return ep
+		}
+	}
+	if !t.remapLogged[ep] {
+		if t.remapLogged == nil {
+			t.remapLogged = map[byte]bool{}
+		}
+		t.remapLogged[ep] = true
+		logx.Info("winusb: endpoint 0x%02x not on this device, using 0x%02x", ep, list[0])
+	}
+	return list[0]
 }
 
 type winusbTransport struct {
@@ -293,6 +350,9 @@ type winusbTransport struct {
 	usb      uintptr
 	timeouts map[byte]uint32
 	closed   bool
+
+	outs, ins   []byte        // endpoints the device really has (nil = unknown)
+	remapLogged map[byte]bool // endpoints already reported as remapped
 }
 
 func (t *winusbTransport) setTimeout(ep byte, d time.Duration) {
@@ -310,6 +370,7 @@ func (t *winusbTransport) Write(ep byte, data []byte, timeout time.Duration) (in
 	if t.closed {
 		return 0, errors.New("closed")
 	}
+	ep = t.pipe(ep)
 	t.setTimeout(ep, timeout)
 	var n uint32
 	var ptr uintptr
@@ -341,6 +402,7 @@ func (t *winusbTransport) Read(ep byte, size int, timeout time.Duration) ([]byte
 	if t.closed {
 		return nil, errors.New("closed")
 	}
+	ep = t.pipe(ep)
 	t.setTimeout(ep, timeout)
 	buf := make([]byte, size)
 	var n uint32

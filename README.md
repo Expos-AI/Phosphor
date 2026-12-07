@@ -76,7 +76,8 @@ Updating: close Phosphor and run the new exe. Settings and themes carry over (fr
 | Thermalright | GrandVision 360, Mjolnir Vision 360, Wonder Vision Pro 360, Frozen Warframe Pro, other bulk USB panels | 87AD:70DB | should work |
 | Thermalright | Trofeo Vision, Assassin Spirit 120 Vision, AS120/BA120 Vision, Frozen Warframe / SE / Pro (HID versions), Elite Vision, LC5 | 0416:5302 | untested |
 | Thermalright | TARAN ARMS, Elite Vision 360 | 0418:5303, 0418:5304, 0416:5406 | untested |
-| Thermalright | Trofeo Vision 9.16 | 0416:5408, 0416:5409 | untested |
+| Thermalright | Trofeo Vision 9.16 | 0416:5408 | tested |
+| Thermalright | Trofeo Vision 9.16 (LY1) | 0416:5409 | untested |
 | Thermalright | Frozen Horizon Pro, Frozen Magic Pro, Frozen Vision V2, Core Vision, Elite Vision, AK120/AX120/PA120 Digital, Wonder Vision, Frozen Warframe / 360 / SE (drive versions) | 87CD:70DB, 0402:3922 | untested |
 | NZXT | Kraken Z53, Z63, Z73 | 1E71:3008 | untested |
 | NZXT | Kraken 2023, Kraken Elite 2023 | 1E71:300E, 1E71:300C | untested |
