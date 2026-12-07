@@ -7,7 +7,6 @@ import (
 	"context"
 	"flag"
 	"fmt"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,8 +20,10 @@ import (
 
 	"github.com/Expos-AI/phosphor/internal/app"
 	"github.com/Expos-AI/phosphor/internal/logx"
+	"github.com/Expos-AI/phosphor/internal/lowpriv"
 	"github.com/Expos-AI/phosphor/internal/panel"
 	"github.com/Expos-AI/phosphor/internal/render"
+	"github.com/Expos-AI/phosphor/internal/secdir"
 	"github.com/Expos-AI/phosphor/internal/sensors"
 )
 
@@ -53,34 +54,52 @@ func main() {
 
 	pSetDpiAwarenessCtx.Call(^uintptr(3)) // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 (-4)
 
-	dataDir := filepath.Join(os.Getenv("APPDATA"), "Phosphor"+suffix)
-	migrated := suffix == "" && migrateDataDir(dataDir) // carries over a FrostPanel install
-	_ = os.MkdirAll(dataDir, 0o755)
-	urlFile := filepath.Join(dataDir, "ui.url")
+	roaming, err := roamingDir()
+	if err != nil {
+		messageBox("Phosphor", "Can't find your AppData folder: "+err.Error())
+		return
+	}
+	dataDir := filepath.Join(roaming, "Phosphor"+suffix)
 
 	// One instance only; a second launch just opens the first one's window.
 	mutex, err := windows.CreateMutex(nil, false, u16(`Local\Phosphor.SingleInstance`+suffix))
 	if err == windows.ERROR_ALREADY_EXISTS {
-		if b, rerr := os.ReadFile(urlFile); rerr == nil {
-			u := strings.TrimSpace(string(b))
-			if i := strings.Index(u, "/?t="); i > 0 {
-				c := http.Client{Timeout: 3 * time.Second} // the first instance may be busy or hung
-				if resp, err := c.Get(u[:i] + "/api/show?t=" + u[i+4:]); err == nil {
-					resp.Body.Close()
-				}
+		// The first one may still be starting: give it a few seconds.
+		for until := time.Now().Add(4 * time.Second); ; time.Sleep(500 * time.Millisecond) {
+			if err = showRunning(suffix); err == nil {
+				return
+			}
+			if time.Now().After(until) {
+				break
 			}
 		}
+		messageBox("Phosphor", "Phosphor is already running, but it isn't answering ("+err.Error()+").\n\nEnd Phosphor.exe in Task Manager (Ctrl+Shift+Esc), then start it again.")
 		return
 	}
 	defer windows.CloseHandle(mutex)
+	if f, err := uiURLFile(suffix); err == nil {
+		_ = os.Remove(f) // the previous run's address
+	}
+
+	var migrated bool
+	var migrateErr error
+	if suffix == "" {
+		migrated, migrateErr = migrateDataDir(dataDir) // carries over a FrostPanel install
+	}
+	_ = os.MkdirAll(dataDir, 0o755)
+	_ = os.Remove(filepath.Join(dataDir, "ui.url")) // older builds left the address where any program could read it
 
 	if err := logx.Init(filepath.Join(dataDir, "logs"), false); err != nil {
 		messageBox("Phosphor", "Can't write logs: "+err.Error())
 	}
+	render.ExtraFFmpegDir = originDir()
 	crashed, crashTrace := logx.CrashSetup()
 	logx.Info("Phosphor %s starting (admin=%v, %s)", app.Version, windows.GetCurrentProcessToken().IsElevated(), runtime.Version())
 	if crashed {
 		logx.Warn("Phosphor closed unexpectedly last time; the crash details are in crash.log")
+	}
+	if migrateErr != nil {
+		logx.Error("couldn't carry over the FrostPanel settings (its folder is untouched): %v", migrateErr)
 	}
 	if migrated {
 		logx.Info("carried over settings and themes from FrostPanel")
@@ -105,8 +124,9 @@ func main() {
 		return !m.OptIn && !mgr.claimed(m)
 	})
 	var a *app.App
-	// Every instance shares the main one's sensor download.
-	setup := &sensorSetup{dir: filepath.Join(os.Getenv("APPDATA"), "Phosphor", "lhm"), setLHMDir: func(d string) {
+	// Every instance shares the main one's sensor download. It goes in the
+	// protected folder: the sidecar loads these DLLs with admin rights.
+	setup := &sensorSetup{oldDir: filepath.Join(roaming, "Phosphor", "lhm"), setLHMDir: func(d string) {
 		if a != nil {
 			_, _ = a.UpdateConfig(func(c *app.Config) { c.LHMPath = d })
 		}
@@ -114,6 +134,12 @@ func main() {
 			_, _ = x.UpdateConfig(func(c *app.Config) { c.LHMPath = d })
 		})
 	}}
+	if d, err := secdir.Dir(); err != nil {
+		logx.Error("protected folder: %v", err)
+		setup.dirErr = err
+	} else {
+		setup.dir = filepath.Join(d, "lhm")
+	}
 	plat := winPlatform{backend: backend, auto: &autostartCache{}, setup: setup, conflicts: &conflictCache{}}
 	link := panel.NewLink(backend, panel.Options{})
 
@@ -147,8 +173,7 @@ func main() {
 	// NVML (NVIDIA's user-mode library) gives GPU readings without admin or
 	// a kernel driver; LHM, listed last, overrides it when it runs.
 	hub := sensors.NewHub(time.Second, sensors.NewBuiltin(), sensors.NewNVML(), lhm)
-	fontDirs := []string{filepath.Join(os.Getenv("WINDIR"), "Fonts"), filepath.Join(os.Getenv("LOCALAPPDATA"), `Microsoft\Windows\Fonts`)}
-	fonts := render.NewFonts(fontDirs...)
+	fonts := render.NewFonts(fontDirs()...)
 
 	a, err = app.New(dataDir, link, hub, fonts, plat)
 	if err == nil && crashed {
@@ -163,9 +188,12 @@ func main() {
 		_ = logx.Init(filepath.Join(dataDir, "logs"), true)
 	}
 	app.SetLHMLocator(sensors.FindLHM)
-	if suffix == "" {
-		go migrateSettings(a, plat) // FrostPanel leftovers belong to the main instance
-	}
+	safeGo("startup checks", func() { // schtasks can be slow; don't hold up the tray and window
+		if suffix == "" {
+			migrateSettings(a, plat) // FrostPanel leftovers belong to the main instance
+		}
+		plat.checkAutostart()
+	})
 
 	if names := plat.ConflictingProcesses(); len(names) > 0 {
 		logx.Warn("%s is running and may hold the screen; close it from the Phosphor window", strings.Join(names, ", "))
@@ -177,35 +205,24 @@ func main() {
 		messageBox("Phosphor", "Can't start the UI: "+err.Error())
 		return
 	}
-	_ = os.WriteFile(urlFile, []byte(srv.URL), 0o600)
+	if f := writeUIURL(suffix, srv.URL); f != "" {
+		defer os.Remove(f)
+	}
 
 	title := "Phosphor"
 	if suffix != "" {
 		title = fmt.Sprintf("Phosphor (%04X:%04X)", devVID, devPID)
 	}
 	t := &Tray{Tip: title}
-	// A panic in one of these would kill the process; remove the tray icon
-	// first so no ghost icon is left, then let it crash (the trace goes to
-	// crash.log and the next start offers to report it).
-	safeGo := func(name string, f func()) {
-		go func() {
-			defer func() {
-				if r := recover(); r != nil {
-					logx.Error("%s crashed: %v", name, r)
-					t.RemoveIcon()
-					panic(r)
-				}
-			}()
-			f()
-		}()
-	}
+	crashTray.Store(t)
 	if suffix == "" {
 		// Before the main link starts, so it never grabs a screen that
 		// belongs to an extra one.
-		mgr.ctx, mgr.hub, mgr.fonts, mgr.auto, mgr.setup, mgr.goSafe = ctx, hub, fonts, plat.auto, setup, safeGo
+		mgr.ctx, mgr.hub, mgr.fonts, mgr.auto, mgr.setup = ctx, hub, fonts, plat.auto, setup
 		mgr.main, mgr.mainLink, mgr.srv = a, link, srv
 		srv.Screens = mgr
 		mgr.load()
+		defer mgr.forgetURLs()
 	}
 	// The tray and power events below apply to every screen.
 	links := func() []*panel.Link {
@@ -228,12 +245,13 @@ func main() {
 			t.Notify("Phosphor is still running", "The screen keeps updating. Use the tray icon to reopen or exit.")
 		})
 	}
-	srv.OnShow = func() { go win.open() }
-	go func() {
+	open := func() { safeGo("window", win.open) }
+	srv.OnShow = open
+	safeGo("ui server", func() {
 		if err := srv.Serve(); err != nil {
 			logx.Error("ui server stopped: %v", err)
 		}
-	}()
+	})
 
 	quit := sync.OnceFunc(func() {
 		logx.Info("exiting")
@@ -241,13 +259,13 @@ func main() {
 		cancel()
 		t.Quit()
 	})
-	t.OnOpen = win.open
+	t.OnOpen = win.open // the tray runs its callbacks through safeGo
 	t.OnSuspend = func() {
 		logx.Info("system is going to sleep; blanking the screen")
 		var wg sync.WaitGroup
 		for _, x := range apps() {
 			wg.Add(1)
-			go func() { defer wg.Done(); x.BlankForSleep(1200 * time.Millisecond) }()
+			safeGo("blank for sleep", func() { defer wg.Done(); x.BlankForSleep(1200 * time.Millisecond) })
 		}
 		wg.Wait()
 	}
@@ -305,7 +323,7 @@ func main() {
 		{label: func() string { return "Exit" }, onClick: quit},
 	}
 	if !*tray { // started from the logon task with --tray: stay in the tray
-		go win.open()
+		open()
 	}
 	t.Run()
 	t.RemoveIcon()
@@ -315,14 +333,22 @@ func main() {
 }
 
 // window hosts the UI in an Edge WebView2 window (built into Windows 11),
-// falling back to the default browser.
+// falling back to the default browser. There is never more than one window.
 type window struct {
 	url, dataDir string
 	title        string
 	onClosed     func()
-	mu           sync.Mutex
-	wv           webview2.WebView
+
+	mu      sync.Mutex
+	wv      webview2.WebView
+	opening bool // a window is being created; open has nothing to add
+	stuck   bool // creating one didn't finish in time and still hasn't returned
+	closed  bool // Phosphor is exiting: no new window
 }
+
+// openTimeout is how long WebView2 gets to come up before the browser is
+// used instead.
+const openTimeout = 20 * time.Second
 
 func (w *window) open() {
 	w.mu.Lock()
@@ -335,44 +361,121 @@ func (w *window) open() {
 		pSetForegroundWindow.Call(h)
 		return
 	}
+	if w.opening || w.closed {
+		w.mu.Unlock()
+		return
+	}
+	if w.stuck { // don't stack a second attempt on one that hangs
+		w.mu.Unlock()
+		w.browser()
+		return
+	}
+	w.opening = true
+	w.mu.Unlock()
+
+	if p := plantedLoader(); p != "" {
+		// Loading it would run that file's code with admin rights.
+		logx.Warn("%s is in a folder any program can write, so the Phosphor window isn't used (delete the file to get it back); opening the UI in the default browser", p)
+		w.mu.Lock()
+		w.opening = false
+		w.mu.Unlock()
+		w.browser()
+		return
+	}
+	// The mutex is never held across the wait: close and later opens must
+	// not hang with a WebView2 that does.
 	done := make(chan bool, 1)
-	go func() {
-		runtime.LockOSThread()
-		defer runtime.UnlockOSThread()
-		wv := webview2.NewWithOptions(webview2.WebViewOptions{
-			AutoFocus: true,
-			DataPath:  filepath.Join(w.dataDir, "webview"),
-			WindowOptions: webview2.WindowOptions{
-				Title: w.title, Width: 1280, Height: 820, IconId: appIconID, Center: true,
-			},
-		})
-		if wv == nil {
-			done <- false
+	safeGo("window thread", func() { w.host(done) })
+	var ok bool
+	select {
+	case ok = <-done:
+	case <-time.After(openTimeout):
+		w.mu.Lock()
+		if w.opening {
+			w.opening, w.stuck = false, true
+			w.mu.Unlock()
+			logx.Warn("the Phosphor window didn't open in %s; opening the UI in the default browser", openTimeout)
+			w.browser()
 			return
 		}
-		w.wv = wv
-		done <- true
-		wv.Navigate(w.url)
-		wv.Run()
-		w.mu.Lock()
-		w.wv = nil
 		w.mu.Unlock()
-		if w.onClosed != nil {
-			w.onClosed()
-		}
-	}()
-	ok := <-done
-	w.mu.Unlock()
+		ok = <-done // it finished just now
+	}
 	if !ok {
 		logx.Warn("WebView2 runtime unavailable; opening the UI in the default browser")
-		_ = exec.Command("rundll32", "url.dll,FileProtocolHandler", w.url).Start()
+		w.browser()
 	}
 }
 
+// host creates the window and runs it on this thread until it is closed.
+func (w *window) host(done chan<- bool) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	wv := webview2.NewWithOptions(webview2.WebViewOptions{
+		AutoFocus: true,
+		DataPath:  filepath.Join(w.dataDir, "webview"),
+		WindowOptions: webview2.WindowOptions{
+			Title: w.title, Width: 1280, Height: 820, IconId: appIconID, Center: true,
+		},
+	})
+	w.mu.Lock()
+	late := w.stuck || w.closed // nobody wants this window any more
+	w.opening, w.stuck = false, false
+	if wv != nil && !late {
+		w.wv = wv
+	}
+	w.mu.Unlock()
+	done <- wv != nil
+	if wv == nil {
+		return
+	}
+	if late {
+		wv.Destroy()
+	} else {
+		wv.Navigate(w.url)
+	}
+	wv.Run()
+	if late {
+		return
+	}
+	w.mu.Lock()
+	w.wv = nil
+	w.mu.Unlock()
+	if w.onClosed != nil {
+		w.onClosed()
+	}
+}
+
+// browser opens the UI in the default browser, without admin rights: the
+// browser and whatever handles http links for this user must not inherit
+// them.
+func (w *window) browser() {
+	w.mu.Lock()
+	closed := w.closed
+	w.mu.Unlock()
+	if closed {
+		return
+	}
+	cmd := exec.Command(secdir.System("rundll32.exe"), "url.dll,FileProtocolHandler", w.url)
+	err := lowpriv.Apply(cmd)
+	if err == nil {
+		if err = cmd.Start(); err == nil {
+			_ = cmd.Process.Release()
+			return
+		}
+	}
+	logx.Error("opening the UI in the browser: %v", err)
+	messageBox("Phosphor", "The Phosphor window couldn't be opened, and neither could your browser:\n\n"+err.Error()+"\n\nPhosphor keeps driving the screen. See the log in %APPDATA%\\Phosphor\\logs.")
+}
+
+// close never waits: Destroy only posts a message to the window's thread,
+// and a window still being created closes itself when it sees closed.
 func (w *window) close() {
 	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.wv != nil {
-		w.wv.Destroy()
+	w.closed = true
+	wv := w.wv
+	w.mu.Unlock()
+	if wv != nil {
+		wv.Destroy()
 	}
 }

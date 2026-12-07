@@ -3,8 +3,12 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,7 +22,9 @@ import (
 	"golang.org/x/sys/windows"
 
 	"github.com/Expos-AI/phosphor/internal/logx"
+	"github.com/Expos-AI/phosphor/internal/lowpriv"
 	"github.com/Expos-AI/phosphor/internal/panel"
+	"github.com/Expos-AI/phosphor/internal/secdir"
 )
 
 // taskName and taskArgs get a per-screen suffix for -device instances.
@@ -37,12 +43,16 @@ type conflictCache struct {
 }
 
 func (w winPlatform) conflicting() []string {
-	conflictCache := w.conflicts
-	conflictCache.Lock()
-	defer conflictCache.Unlock()
-	if time.Since(conflictCache.at) < 5*time.Second && conflictCache.names != nil {
-		return conflictCache.names
+	c := w.conflicts
+	c.Lock()
+	if time.Since(c.at) < 5*time.Second && c.names != nil {
+		names := c.names
+		c.Unlock()
+		return names
 	}
+	c.Unlock()
+	// Listing USB devices can take a while: not under the lock, which every
+	// UI poll takes. Two polls may both look; the later answer is kept.
 	seen := map[string]bool{}
 	var names []string
 	if refs, err := w.backend.Find(); err == nil {
@@ -61,7 +71,9 @@ func (w winPlatform) conflicting() []string {
 	if len(names) == 0 { // nothing plugged in yet: assume Thermalright
 		names = []string{"trcc.exe", "usblcdnew.exe", "usblcd.exe"}
 	}
-	conflictCache.at, conflictCache.names = time.Now(), names
+	c.Lock()
+	c.at, c.names = time.Now(), names
+	c.Unlock()
 	return names
 }
 
@@ -80,6 +92,21 @@ type autostartCache struct {
 	mu      sync.Mutex
 	known   bool
 	enabled bool
+	asking  bool      // a query is running; polls get the last answer meanwhile
+	gen     int       // bumped when the task changes, so an answer asked before that is dropped
+	retry   time.Time // schtasks failed: don't ask again before this
+}
+
+// set records what SetAutostart just did. When that failed (ok false) the
+// task's state is unknown and the next poll asks.
+func (c *autostartCache) set(on, ok bool) {
+	c.mu.Lock()
+	c.gen++
+	c.known, c.retry = ok, time.Time{}
+	if ok {
+		c.enabled = on
+	}
+	c.mu.Unlock()
 }
 
 func (winPlatform) IsAdmin() bool {
@@ -143,41 +170,236 @@ func (w winPlatform) CloseConflicting() error {
 	return nil
 }
 
+// schtasks runs schtasks.exe by its full path, without a window, and gives
+// up after 15 seconds. The error says what schtasks printed.
 func schtasks(args ...string) (string, error) {
-	cmd := exec.Command("schtasks.exe", args...)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, secdir.System("schtasks.exe"), args...)
+	cmd.Env = secdir.CleanEnv()
+	cmd.WaitDelay = 2 * time.Second
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
-	out, err := cmd.CombinedOutput()
-	return string(out), err
+	b, err := cmd.CombinedOutput()
+	out := strings.TrimSpace(string(b))
+	switch {
+	case err == nil:
+		return out, nil
+	case ctx.Err() != nil:
+		return out, errors.New("schtasks: no answer after 15 seconds")
+	case out == "":
+		return out, fmt.Errorf("schtasks: %w", err)
+	}
+	return out, fmt.Errorf("schtasks: %s (%w)", out, err)
+}
+
+// taskExists reports whether a scheduled task is registered. The error is
+// for schtasks not running or not answering, not for "no such task".
+func taskExists(name string) (bool, error) {
+	_, err := schtasks("/Query", "/TN", name)
+	var said *exec.ExitError
+	if err == nil || errors.As(err, &said) {
+		return err == nil, nil
+	}
+	return false, err
 }
 
 func (w winPlatform) Autostart() bool {
-	w.auto.mu.Lock()
-	defer w.auto.mu.Unlock()
-	if !w.auto.known {
-		_, err := schtasks("/Query", "/TN", taskName)
-		w.auto.enabled, w.auto.known = err == nil, true
+	c := w.auto
+	c.mu.Lock()
+	if c.known || c.asking || time.Now().Before(c.retry) {
+		on := c.enabled
+		c.mu.Unlock()
+		return on
 	}
-	return w.auto.enabled
+	c.asking = true
+	gen := c.gen
+	c.mu.Unlock()
+	// Not under the lock: every UI poll of every screen comes through here
+	// and schtasks can take seconds.
+	on, err := taskExists(taskName)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.asking = false
+	switch {
+	case err != nil:
+		logx.Warn("can't tell whether Start with Windows is on: %v", err)
+		c.retry = time.Now().Add(time.Minute)
+	case c.gen == gen:
+		c.enabled, c.known = on, true
+	}
+	return c.enabled
+}
+
+// self is the running exe, opened at start and kept open without sharing
+// for write or delete. Windows lets a running exe be renamed, so a program
+// without admin rights could otherwise put another file under its name
+// before it is copied to the protected folder.
+var self = func() *os.File {
+	p, err := os.Executable()
+	if err != nil {
+		return nil
+	}
+	h, err := windows.CreateFile(u16(p), windows.GENERIC_READ, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		return nil
+	}
+	return os.NewFile(uintptr(h), p)
+}()
+
+// taskExe is the copy of Phosphor a logon task runs:
+// <protected folder>\bin\Phosphor.exe, or bin\VVVV-PPPP\Phosphor.exe for a
+// -device instance's task. The task has admin rights without a UAC prompt,
+// so it must not run an exe from a folder any program can write.
+func taskExe(name string) (string, error) {
+	sub := []string{"bin"}
+	if dev := strings.TrimPrefix(name, "Phosphor-"); dev != name {
+		sub = append(sub, dev)
+	}
+	d, err := secdir.Sub(sub...)
+	return filepath.Join(d, "Phosphor.exe"), err
+}
+
+// protectExe makes the protected copy match the running exe (the one the
+// user approved at the UAC prompt) and returns the copy's path.
+func protectExe() (string, error) {
+	dst, err := taskExe(taskName)
+	if err != nil {
+		return "", err
+	}
+	if self == nil {
+		return "", errors.New("can't read the running Phosphor.exe")
+	}
+	si, err := self.Stat()
+	if err != nil {
+		return "", err
+	}
+	src := func() io.Reader { return io.NewSectionReader(self, 0, si.Size()) }
+	if di, err := os.Stat(dst); err == nil {
+		if os.SameFile(si, di) {
+			return dst, nil // started from the copy
+		}
+		if di.Size() == si.Size() {
+			if f, err := os.Open(dst); err == nil {
+				a, b := sha256.New(), sha256.New()
+				_, aerr := io.Copy(a, src())
+				_, berr := io.Copy(b, f)
+				f.Close()
+				if aerr == nil && berr == nil && bytes.Equal(a.Sum(nil), b.Sum(nil)) {
+					return dst, nil
+				}
+			}
+		}
+	}
+	// Written under another name and renamed over, so the task never finds
+	// half an exe.
+	tmp, err := os.CreateTemp(filepath.Dir(dst), "Phosphor-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	_, err = io.Copy(tmp, src())
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp.Name(), dst)
+	}
+	if err != nil {
+		os.Remove(tmp.Name())
+		return "", err
+	}
+	// Where it came from, so the copy still finds an ffmpeg.exe kept there.
+	if err := os.WriteFile(filepath.Join(filepath.Dir(dst), originFile), []byte(filepath.Dir(self.Name())), 0o600); err != nil {
+		logx.Warn("couldn't note where Phosphor was started from: %v", err)
+	}
+	logx.Info("copied this Phosphor.exe to %s for Start with Windows", dst)
+	return dst, nil
+}
+
+const originFile = "origin.txt"
+
+// originDir is the folder the protected copy was made from, when the copy is
+// what is running; "" otherwise.
+func originDir() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	if d, err := secdir.Dir(); err != nil || !strings.HasPrefix(strings.ToLower(exe), strings.ToLower(d)+`\`) {
+		return ""
+	}
+	b, err := os.ReadFile(filepath.Join(filepath.Dir(exe), originFile))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+// checkAutostart runs at every start with the task on. It brings the
+// protected copy up to date with the exe that is running, and moves a task
+// from an older build (which ran the exe where it was unzipped) to the copy.
+func (w winPlatform) checkAutostart() {
+	if !w.Autostart() {
+		return
+	}
+	dst, err := protectExe()
+	if err != nil {
+		logx.Warn("couldn't update the copy of Phosphor that Start with Windows runs: %v", err)
+		return
+	}
+	xml, err := schtasks("/Query", "/TN", taskName, "/XML")
+	if err != nil {
+		logx.Warn("couldn't check the Start with Windows task: %v", err)
+		return
+	}
+	if strings.Contains(strings.ToLower(xml), strings.ToLower(xmlEsc(dst))) {
+		return
+	}
+	logx.Info("the Start with Windows task ran Phosphor from a folder any program can write; pointing it at %s", dst)
+	if err := w.SetAutostart(true); err != nil {
+		logx.Warn("couldn't update the Start with Windows task: %v", err)
+	}
+}
+
+// taskUser is the account the task is for, DOMAIN\name, from the process
+// token rather than the environment.
+func taskUser() (string, error) {
+	tu, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return "", err
+	}
+	name, domain, _, err := tu.User.Sid.LookupAccount("")
+	if err != nil {
+		return tu.User.Sid.String(), nil // the task XML takes a SID too
+	}
+	return domain + `\` + name, nil
 }
 
 // SetAutostart registers a logon task with "run with highest privileges", so
 // Phosphor starts elevated at logon without a UAC prompt. The task never
 // times out and ignores battery state (Task Scheduler's defaults would kill a
 // long-running app after 3 days).
-func (w winPlatform) SetAutostart(on bool) error {
-	defer func() { w.auto.mu.Lock(); w.auto.known = false; w.auto.mu.Unlock() }()
+func (w winPlatform) SetAutostart(on bool) (err error) {
+	defer func() { w.auto.set(on, err == nil) }()
 	if !on {
-		if out, err := schtasks("/Delete", "/TN", taskName, "/F"); err != nil {
-			return fmt.Errorf("schtasks: %s", strings.TrimSpace(out))
+		if _, err := schtasks("/Delete", "/TN", taskName, "/F"); err != nil {
+			return err
+		}
+		// The copy the task ran. It stays if it is the one running now.
+		if dst, err := taskExe(taskName); err == nil {
+			_ = os.Remove(dst)
+			_ = os.Remove(filepath.Dir(dst)) // a -device task's own folder
 		}
 		logx.Info("autostart disabled")
 		return nil
 	}
-	exe, err := os.Executable()
+	exe, err := protectExe()
+	if err != nil {
+		return fmt.Errorf("couldn't put a protected copy of Phosphor in place for the task to run: %w", err)
+	}
+	user, err := taskUser()
 	if err != nil {
 		return err
 	}
-	user := os.Getenv("USERDOMAIN") + `\` + os.Getenv("USERNAME")
 	xml := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo><Description>Drives the cooler's LCD screen.</Description></RegistrationInfo>
@@ -198,20 +420,33 @@ func (w winPlatform) SetAutostart(on bool) error {
   </Settings>
   <Actions Context="Author"><Exec><Command>%s</Command><Arguments>%s</Arguments><WorkingDirectory>%s</WorkingDirectory></Exec></Actions>
 </Task>`, xmlEsc(user), xmlEsc(user), xmlEsc(exe), xmlEsc(taskArgs), xmlEsc(filepath.Dir(exe)))
-	tmp := filepath.Join(os.TempDir(), "phosphor-task.xml")
 	u := utf16.Encode([]rune(xml))
 	b := []byte{0xFF, 0xFE}
 	for _, c := range u {
 		b = append(b, byte(c), byte(c>>8))
 	}
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	// schtasks reads the task from a file; in %TEMP% it could be swapped
+	// between the write and the read.
+	dir, err := secdir.Sub("tmp")
+	if err != nil {
 		return err
 	}
-	defer os.Remove(tmp)
-	if out, err := schtasks("/Create", "/TN", taskName, "/XML", tmp, "/F"); err != nil {
-		return fmt.Errorf("schtasks: %s", strings.TrimSpace(out))
+	f, err := os.CreateTemp(dir, "task-*.xml")
+	if err != nil {
+		return err
 	}
-	logx.Info("autostart enabled (scheduled task %q)", taskName)
+	defer os.Remove(f.Name())
+	_, err = f.Write(b)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	if _, err := schtasks("/Create", "/TN", taskName, "/XML", f.Name(), "/F"); err != nil {
+		return err
+	}
+	logx.Info("autostart enabled (scheduled task %q runs %s)", taskName, exe)
 	return nil
 }
 
@@ -220,9 +455,23 @@ func xmlEsc(s string) string {
 	return r.Replace(s)
 }
 
+// OpenPath shows a folder in Explorer, started by its full path and without
+// admin rights (an elevated Explorer loads this user's shell extensions).
 func (winPlatform) OpenPath(p string) error {
-	cmd := exec.Command("explorer.exe", p)
-	return cmd.Start()
+	win, err := windows.KnownFolderPath(windows.FOLDERID_Windows, 0)
+	if err != nil {
+		if win, err = windows.GetSystemWindowsDirectory(); err != nil {
+			return err
+		}
+	}
+	cmd := exec.Command(filepath.Join(win, "explorer.exe"), p)
+	if err := lowpriv.Apply(cmd); err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	return cmd.Process.Release()
 }
 
 // RestartPresent repairs the screen's USB device (the "Repair USB device"

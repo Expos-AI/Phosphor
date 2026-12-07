@@ -60,7 +60,7 @@ Smooth gauges, warning values that pulse, glitch/fade/slide/wipe transitions, a 
 2. Grab `Phosphor-windows-x64.zip` from [Releases](https://github.com/Expos-AI/phosphor/releases/latest) and unzip it.
 3. Run `Phosphor.exe`. It needs admin to repair the USB device and read CPU temps (same as TRCC). It isn't code signed, so SmartScreen will probably complain: More info > Run anyway. Releases are built by GitHub Actions from this repo and have SHA-256 checksums.
 4. Click **Set up automatically** in the yellow banner. That downloads LibreHardwareMonitor from NuGet and the PawnIO driver from GitHub. This is the only time the app goes online.
-5. Turn on Settings > Start with Windows. It starts Phosphor with admin rights at sign-in, without a UAC prompt every time.
+5. Turn on Settings > Start with Windows. It starts Phosphor with admin rights at sign-in, without a UAC prompt every time. The task runs a copy of the exe kept in `%ProgramData%\Phosphor\bin`, a folder only administrators can write, so nothing can swap the exe that starts with admin rights. The copy is refreshed whenever you run a different `Phosphor.exe` yourself, and removed when you turn the setting off.
 
 Closing the window leaves it in the tray. Use Exit in the tray menu to quit.
 
@@ -123,7 +123,7 @@ Phosphor is built for these: *Thermalright LCD stuck on logo*, *TRCC not detecti
 
 ## Privacy
 
-No telemetry. Nothing goes online except the sensor download when you click it (nuget.org and github.com only); Report my cooler just opens a GitHub page in your browser. The Diagnostics tab and its export only read things on your PC. The UI runs on 127.0.0.1 with a random token. Settings and themes are in `%APPDATA%\Phosphor`.
+No telemetry. Nothing goes online except the sensor download when you click it (nuget.org and github.com only); Report my cooler just opens a GitHub page in your browser. The Diagnostics tab and its export only read things on your PC. The UI runs on 127.0.0.1 with a random token. Settings and themes are in `%APPDATA%\Phosphor`. What Phosphor runs or loads with admin rights (the sensor library, the Start with Windows copy) is in `%ProgramData%\Phosphor`, which only administrators can open.
 
 Phosphor doesn't install any drivers itself. The screen uses Windows' built-in WinUSB or HID drivers. Sensors come from LibreHardwareMonitor, which uses the PawnIO driver (it has its own installer you click through). Phosphor won't load a LibreHardwareMonitor older than 0.9.5, because those use the old WinRing0 driver with a known security hole. Theme files you import are size-checked and sanitized before anything is unpacked. The full security and reliability review is in [docs/AUDIT.md](docs/AUDIT.md).
 

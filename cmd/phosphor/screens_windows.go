@@ -27,13 +27,12 @@ import (
 // (%APPDATA%\Phosphor-VVVV-PPPP), so a screen set up that way carries over.
 // Sensors and fonts are shared with the main screen.
 type screenManager struct {
-	ctx    context.Context
-	raw    panel.Backend // every supported device, unfiltered
-	hub    *sensors.Hub
-	fonts  *render.Fonts
-	auto   *autostartCache
-	setup  *sensorSetup
-	goSafe func(name string, f func())
+	ctx   context.Context
+	raw   panel.Backend // every supported device, unfiltered
+	hub   *sensors.Hub
+	fonts *render.Fonts
+	auto  *autostartCache
+	setup *sensorSetup
 
 	main     *app.App
 	mainLink *panel.Link
@@ -51,6 +50,7 @@ type extraScreen struct {
 	cancel context.CancelFunc
 	lock   windows.Handle // the screen's single-instance mutex (0 = not held yet)
 	gone   bool           // dropped: a start still in flight must not bring it back
+	url    string         // the address file written for the old -device shortcut
 	app    *app.App       // nil until the screen is running
 	link   *panel.Link
 }
@@ -103,7 +103,8 @@ func (m *screenManager) load() {
 	cfg := m.main.Config()
 	ids := cfg.ExtraScreens
 	if !cfg.ExtraScreensAdopted {
-		dirs, _ := filepath.Glob(filepath.Join(os.Getenv("APPDATA"), "Phosphor-????-????"))
+		roaming, _ := roamingDir() // main checked it
+		dirs, _ := filepath.Glob(filepath.Join(roaming, "Phosphor-????-????"))
 		for _, d := range dirs {
 			v, p, ok := parseScreenID(strings.Replace(strings.TrimPrefix(filepath.Base(d), "Phosphor-"), "-", ":", 1))
 			if !ok || panel.Lookup(v, p) == nil {
@@ -114,7 +115,7 @@ func (m *screenManager) load() {
 				logx.Info("screen %s was set up as a separate -device instance; this window drives it from now on", id)
 				ids = append(ids, id)
 			}
-			go dropLegacyTask(v, p) // schtasks can be slow; don't hold up the tray and window
+			safeGo("legacy task", func() { dropLegacyTask(v, p) }) // schtasks can be slow; don't hold up the tray and window
 		}
 		if _, err := m.main.UpdateConfig(func(c *app.Config) { c.ExtraScreens, c.ExtraScreensAdopted = ids, true }); err != nil {
 			logx.Warn("couldn't save the list of extra screens: %v", err)
@@ -140,12 +141,19 @@ func contains(list []string, s string) bool {
 // place it would start a second Phosphor for a screen this one now drives.
 func dropLegacyTask(vid, pid uint16) {
 	name := fmt.Sprintf("Phosphor-%04X-%04X", vid, pid)
-	if _, err := schtasks("/Query", "/TN", name); err != nil {
+	if on, err := taskExists(name); !on {
+		if err != nil {
+			logx.Warn("couldn't look for the logon task %q: %v", name, err)
+		}
 		return
 	}
-	if out, err := schtasks("/Delete", "/TN", name, "/F"); err != nil {
-		logx.Warn("couldn't remove the logon task %q: %s", name, strings.TrimSpace(out))
+	if _, err := schtasks("/Delete", "/TN", name, "/F"); err != nil {
+		logx.Warn("couldn't remove the logon task %q: %v", name, err)
 		return
+	}
+	if exe, err := taskExe(name); err == nil { // the copy that task ran
+		_ = os.Remove(exe)
+		_ = os.Remove(filepath.Dir(exe))
 	}
 	logx.Info("removed the logon task %q (this Phosphor drives that screen now)", name)
 }
@@ -188,7 +196,7 @@ func (m *screenManager) start(id string, wait bool) error {
 		return fmt.Errorf("another Phosphor (started with -device %s) is driving this screen; exit it from its tray icon, then add the screen again", id)
 	}
 	logx.Warn("screen %s is held by a Phosphor started with -device; it joins this window when that one exits", id)
-	m.goSafe("extra screen "+id, func() {
+	safeGo("extra screen "+id, func() {
 		t := time.NewTicker(3 * time.Second)
 		defer t.Stop()
 		for {
@@ -236,7 +244,9 @@ func (m *screenManager) acquire(e *extraScreen) bool {
 
 // run builds the screen's App and starts its link and render loop.
 func (m *screenManager) run(ctx context.Context, e *extraScreen) error {
-	dir := filepath.Join(os.Getenv("APPDATA"), fmt.Sprintf("Phosphor-%04X-%04X", e.model.VID, e.model.PID))
+	suffix := fmt.Sprintf("-%04X-%04X", e.model.VID, e.model.PID)
+	roaming, _ := roamingDir() // main checked it
+	dir := filepath.Join(roaming, "Phosphor"+suffix)
 	be := panel.Select(m.raw, e.model.VID, e.model.PID)
 	plat := winPlatform{backend: be, auto: m.auto, setup: m.setup, conflicts: &conflictCache{}}
 	link := panel.NewLink(be, panel.Options{})
@@ -253,8 +263,7 @@ func (m *screenManager) run(ctx context.Context, e *extraScreen) error {
 			c.LHMPath = lhm
 		})
 	}
-	// Starting the old -device shortcut now brings up this window.
-	_ = os.WriteFile(filepath.Join(dir, "ui.url"), []byte(m.srv.URL), 0o600)
+	_ = os.Remove(filepath.Join(dir, "ui.url")) // older builds left the address where any program could read it
 	// Registered under the lock drop takes, so a removal that came in while
 	// the App was loading can't be followed by a late AddDisplay.
 	m.mu.Lock()
@@ -263,10 +272,12 @@ func (m *screenManager) run(ctx context.Context, e *extraScreen) error {
 		return errScreenGone
 	}
 	e.app, e.link = a, link
+	// Starting the old -device shortcut now brings up this window.
+	e.url = writeUIURL(suffix, m.srv.URL)
 	m.srv.AddDisplay(e.id, e.model.Name, a)
 	m.mu.Unlock()
-	m.goSafe("panel link "+e.id, func() { link.Run(ctx) })
-	m.goSafe("render loop "+e.id, func() { a.Run(ctx) })
+	safeGo("panel link "+e.id, func() { link.Run(ctx) })
+	safeGo("render loop "+e.id, func() { a.Run(ctx) })
 	logx.Info("driving extra screen %s (%s)", e.id, e.model)
 	return nil
 }
@@ -287,8 +298,25 @@ func (m *screenManager) drop(e *extraScreen) {
 		windows.CloseHandle(e.lock)
 		e.lock = 0
 	}
+	if e.url != "" {
+		_ = os.Remove(e.url)
+		e.url = ""
+	}
 	m.candAt = time.Time{}
 	m.mu.Unlock()
+}
+
+// forgetURLs removes the address files on exit: the token in them dies with
+// this process.
+func (m *screenManager) forgetURLs() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, e := range m.extras {
+		if e.url != "" {
+			_ = os.Remove(e.url)
+			e.url = ""
+		}
+	}
 }
 
 // remember adds (or, with keep false, removes) a screen in the saved list.

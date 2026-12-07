@@ -178,11 +178,11 @@ type Tray struct {
 	OnLock    func(locked bool)
 	OnDevice  func(path string, removed bool)
 
+	iconMu     sync.Mutex // guards hwnd, icon and iconShown: other goroutines notify, quit and remove the icon
 	hwnd       windows.HWND
 	icon       windows.Handle
-	taskbarMsg uint32
-	iconMu     sync.Mutex
 	iconShown  bool
+	taskbarMsg uint32
 	powerReg   uintptr
 	devReg     uintptr
 	lastResume time.Time
@@ -199,6 +199,8 @@ func (t *Tray) nid() *notifyIconData {
 
 // Notify shows a balloon/toast from the tray icon.
 func (t *Tray) Notify(title, text string) {
+	t.iconMu.Lock()
+	defer t.iconMu.Unlock()
 	if t.hwnd == 0 {
 		return
 	}
@@ -218,7 +220,9 @@ func (t *Tray) Run() {
 	if icon == 0 {
 		icon, _, _ = pLoadIcon.Call(0, 32512) // IDI_APPLICATION
 	}
+	t.iconMu.Lock()
 	t.icon = windows.Handle(icon)
+	t.iconMu.Unlock()
 	t.taskbarMsg = uint32(must(pRegisterWindowMsg.Call(uintptr(unsafe.Pointer(u16("TaskbarCreated"))))))
 
 	cls := u16("PhosphorTray")
@@ -226,7 +230,9 @@ func (t *Tray) Run() {
 	wc.Size = uint32(unsafe.Sizeof(wc))
 	pRegisterClassEx.Call(uintptr(unsafe.Pointer(&wc)))
 	h, _, _ := pCreateWindowEx.Call(0, uintptr(unsafe.Pointer(cls)), uintptr(unsafe.Pointer(u16("Phosphor"))), 0, 0, 0, 0, 0, 0, 0, inst, 0)
+	t.iconMu.Lock()
 	t.hwnd = windows.HWND(h)
+	t.iconMu.Unlock()
 	t.addIcon()
 	t.registerNotifications()
 	defer t.unregisterNotifications()
@@ -290,8 +296,11 @@ func (t *Tray) unregisterNotifications() {
 
 // Quit removes the icon and stops Run.
 func (t *Tray) Quit() {
-	if t.hwnd != 0 {
-		pPostMessage.Call(uintptr(t.hwnd), wmClose, 0, 0)
+	t.iconMu.Lock()
+	h := t.hwnd
+	t.iconMu.Unlock()
+	if h != 0 {
+		pPostMessage.Call(uintptr(h), wmClose, 0, 0)
 	}
 }
 
@@ -307,7 +316,7 @@ func (t *Tray) wndProc(hwnd windows.HWND, m uint32, wp, lp uintptr) uintptr {
 		switch lp & 0xFFFF {
 		case wmLButtonUp, wmLButtonDbl:
 			if t.OnOpen != nil {
-				go t.OnOpen()
+				safeGo("tray open", t.OnOpen)
 			}
 		case wmRButtonUp:
 			t.menu()
@@ -327,14 +336,14 @@ func (t *Tray) wndProc(hwnd windows.HWND, m uint32, wp, lp uintptr) uintptr {
 			// Windows sends both after a user-initiated wake; act once.
 			if time.Since(t.lastResume) > 10*time.Second && t.OnResume != nil {
 				t.lastResume = time.Now()
-				go t.OnResume()
+				safeGo("resume", t.OnResume)
 			}
 		case pbtSettingChange:
 			if lp != 0 && t.OnDisplay != nil {
 				ps := (*powerBroadcastSetting)(lparamPtr(lp))
 				if ps.PowerSetting == guidConsoleDisplayState && ps.DataLength >= 4 {
 					state := *(*uint32)(unsafe.Pointer(&ps.Data[0])) // 0 off, 1 on, 2 dimmed
-					go t.OnDisplay(state != 0)
+					safeGo("display state", func() { t.OnDisplay(state != 0) })
 				}
 			}
 		}
@@ -343,7 +352,7 @@ func (t *Tray) wndProc(hwnd windows.HWND, m uint32, wp, lp uintptr) uintptr {
 		if t.OnDevice != nil {
 			switch wp {
 			case dbtDevnodesChanged:
-				go t.OnDevice("", false)
+				safeGo("device change", func() { t.OnDevice("", false) })
 			case dbtArrival, dbtRemoveComplete:
 				if lp != 0 {
 					hdr := (*devBroadcastHdr)(lparamPtr(lp))
@@ -354,7 +363,7 @@ func (t *Tray) wndProc(hwnd windows.HWND, m uint32, wp, lp uintptr) uintptr {
 						if n > 0 && n < 4096 {
 							path = windows.UTF16ToString(unsafe.Slice(&d.Name[0], n))
 						}
-						go t.OnDevice(path, wp == dbtRemoveComplete)
+						safeGo("device change", func() { t.OnDevice(path, wp == dbtRemoveComplete) })
 					}
 				}
 			}
@@ -362,7 +371,7 @@ func (t *Tray) wndProc(hwnd windows.HWND, m uint32, wp, lp uintptr) uintptr {
 		return 1
 	case m == wmWTSSession:
 		if t.OnLock != nil && (wp == wtsLock || wp == wtsUnlock) {
-			go t.OnLock(wp == wtsLock)
+			safeGo("session lock", func() { t.OnLock(wp == wtsLock) })
 		}
 		return 0
 	case m == wmEndSession:
@@ -404,11 +413,17 @@ func (t *Tray) menu() {
 	pPostMessage.Call(uintptr(t.hwnd), 0, 0, 0)
 	if cmd > 0 && int(cmd) <= len(t.Items) {
 		if f := t.Items[cmd-1].onClick; f != nil {
-			go f()
+			safeGo("tray menu", f)
 		}
 	}
 }
 
 func messageBox(title, text string) {
 	pMessageBox.Call(0, uintptr(unsafe.Pointer(u16(text))), uintptr(unsafe.Pointer(u16(title))), 0x40 /*MB_ICONINFORMATION*/)
+}
+
+// askYesNo reports whether the user chose Yes.
+func askYesNo(title, text string) bool {
+	r, _, _ := pMessageBox.Call(0, uintptr(unsafe.Pointer(u16(text))), uintptr(unsafe.Pointer(u16(title))), 0x4|0x30 /*MB_YESNO|MB_ICONWARNING*/)
+	return r == 6 // IDYES
 }
