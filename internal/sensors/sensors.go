@@ -38,7 +38,8 @@ type Hub struct {
 	snap      map[string]Reading
 	order     []string
 	interval  time.Duration
-	panics    map[string]string // provider -> last panic, shown as its status
+	panics    map[string]string // provider -> last panic, shown as its status until a poll succeeds
+	logged    map[string]string // provider -> last panic written to the log
 	version   uint64            // bumps on every tick
 }
 
@@ -97,11 +98,14 @@ func (h *Hub) poll(p Provider) (out []Reading) {
 		if r := recover(); r != nil {
 			msg := fmt.Sprint(r)
 			h.mu.Lock()
-			first := h.panics[p.Name()] == ""
 			if h.panics == nil {
-				h.panics = map[string]string{}
+				h.panics, h.logged = map[string]string{}, map[string]string{}
 			}
 			h.panics[p.Name()] = msg
+			// Logged once per distinct panic, not on every tick, even when
+			// good polls in between clear the status.
+			first := h.logged[p.Name()] != msg
+			h.logged[p.Name()] = msg
 			h.mu.Unlock()
 			if first {
 				logx.Error("sensors: %s crashed and was skipped: %s\n%s", p.Name(), msg, debug.Stack())
@@ -109,7 +113,17 @@ func (h *Hub) poll(p Provider) (out []Reading) {
 			out = nil
 		}
 	}()
-	return p.Poll()
+	out = p.Poll()
+	// It works again: stop reporting the old panic as its status.
+	h.mu.RLock()
+	failed := h.panics[p.Name()] != ""
+	h.mu.RUnlock()
+	if failed {
+		h.mu.Lock()
+		delete(h.panics, p.Name())
+		h.mu.Unlock()
+	}
+	return out
 }
 
 var groups = []string{"CPU", "GPU", "Memory", "Storage", "Network", "Fans", "Motherboard", "Other"}

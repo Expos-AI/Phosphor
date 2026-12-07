@@ -81,3 +81,101 @@ func TestVersions(t *testing.T) {
 		}
 	}
 }
+
+func onePackage(t *testing.T, content string) Fetch {
+	pk := nupkg(t, "Lib", "1.0.0", "", map[string]string{"lib/net472/Lib.dll": content})
+	return func(u string) ([]byte, error) {
+		if u == Feed+"lib/1.0.0/lib.1.0.0.nupkg" {
+			return pk, nil
+		}
+		return nil, fmt.Errorf("404 %s", u)
+	}
+}
+
+func TestInstallKeepsOldCopyWhenDownloadFails(t *testing.T) {
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "lhm")
+	os.MkdirAll(dir, 0o755)
+	os.WriteFile(filepath.Join(dir, "Lib.dll"), []byte("old"), 0o644)
+	offline := func(u string) ([]byte, error) { return nil, fmt.Errorf("offline") }
+	if _, err := Install(offline, "Lib", "1.0.0", dir, nil); err == nil {
+		t.Fatal("install should fail offline")
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "Lib.dll")); string(b) != "old" {
+		t.Fatalf("the working copy was touched: %q", b)
+	}
+	if ents, _ := os.ReadDir(parent); len(ents) != 1 {
+		t.Fatalf("leftovers next to the install: %v", ents)
+	}
+}
+
+func TestInstallReplacesAndCleansUp(t *testing.T) {
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "lhm")
+	os.MkdirAll(dir, 0o755)
+	os.WriteFile(filepath.Join(dir, "Lib.dll"), []byte("old"), 0o644)
+	os.WriteFile(filepath.Join(dir, "Gone.dll"), []byte("old"), 0o644)
+	os.MkdirAll(filepath.Join(parent, "lhm.new-123"), 0o755) // from an earlier failed run
+	os.MkdirAll(filepath.Join(parent, "lhm.old-456"), 0o755)
+	os.MkdirAll(filepath.Join(parent, "lhm2"), 0o755) // not ours
+	if _, err := Install(onePackage(t, "new"), "Lib", "1.0.0", dir, nil); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "Lib.dll")); string(b) != "new" {
+		t.Fatalf("Lib.dll = %q", b)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "Gone.dll")); err == nil {
+		t.Fatal("a file from the old copy survived")
+	}
+	ents, _ := os.ReadDir(parent)
+	var names []string
+	for _, e := range ents {
+		names = append(names, e.Name())
+	}
+	if fmt.Sprint(names) != "[lhm lhm2]" {
+		t.Fatalf("folders after install: %v", names)
+	}
+}
+
+func TestInstallKeepsOldCopyWhenMainDLLMissing(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "lhm")
+	os.MkdirAll(dir, 0o755)
+	os.WriteFile(filepath.Join(dir, "Other.dll"), []byte("old"), 0o644)
+	// The package installs Lib.dll, but Other.dll is what was asked for.
+	pk := nupkg(t, "Other", "1.0.0", "", map[string]string{"lib/net472/Lib.dll": "x"})
+	fetch := func(string) ([]byte, error) { return pk, nil }
+	if _, err := Install(fetch, "Other", "1.0.0", dir, nil); err == nil {
+		t.Fatal("install without the main DLL should fail")
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "Other.dll")); string(b) != "old" {
+		t.Fatal("the working copy was touched")
+	}
+}
+
+func TestInstallRefusesLink(t *testing.T) {
+	parent := t.TempDir()
+	target := filepath.Join(parent, "elsewhere")
+	os.MkdirAll(target, 0o755)
+	dir := filepath.Join(parent, "lhm")
+	if err := os.Symlink(target, dir); err != nil {
+		t.Skip("can't create a symlink here:", err)
+	}
+	if _, err := Install(onePackage(t, "new"), "Lib", "1.0.0", dir, nil); err == nil {
+		t.Fatal("install through a link should be refused")
+	}
+	if ents, _ := os.ReadDir(target); len(ents) != 0 {
+		t.Fatalf("files were written through the link: %v", ents)
+	}
+}
+
+func TestUnsafeFileNameRejected(t *testing.T) {
+	pk := nupkg(t, "Lib", "1.0.0", "", map[string]string{"lib/net472/Lib.dll": "x", "lib/net472/x:evil.dll": "y"})
+	fetch := func(string) ([]byte, error) { return pk, nil }
+	dir := filepath.Join(t.TempDir(), "lhm")
+	if _, err := Install(fetch, "Lib", "1.0.0", dir, nil); err == nil {
+		t.Fatal("a file name with a colon should be rejected")
+	}
+	if _, err := os.Stat(dir); err == nil {
+		t.Fatal("a failed install left the folder behind")
+	}
+}

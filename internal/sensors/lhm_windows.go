@@ -7,7 +7,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,6 +26,7 @@ import (
 	"golang.org/x/sys/windows"
 
 	"github.com/Expos-AI/phosphor/internal/logx"
+	"github.com/Expos-AI/phosphor/internal/secdir"
 )
 
 // The sidecar loads LibreHardwareMonitorLib.dll (MPL-2.0, the same library
@@ -33,6 +34,9 @@ import (
 // line per request. Running it out-of-process means a driver/library hiccup
 // can never take the LCD loop down with it; it's simply restarted.
 const lhmScript = `
+# Modules only from PowerShell's own folder: one planted in the user's
+# Documents must not be able to stand in for a cmdlet used below.
+$env:PSModulePath = $PSHOME + '\Modules'
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
@@ -52,7 +56,9 @@ public static class FpResolver {
   static string dir;
   public static void Install(string d) { dir = d; AppDomain.CurrentDomain.AssemblyResolve += OnResolve; }
   static Assembly OnResolve(object s, ResolveEventArgs e) {
-    string p = Path.Combine(dir, new AssemblyName(e.Name).Name + ".dll");
+    string n = new AssemblyName(e.Name).Name;
+    if (n != Path.GetFileName(n)) return null; // only files directly in the library folder
+    string p = Path.Combine(dir, n + ".dll");
     return File.Exists(p) ? Assembly.LoadFrom(p) : null;
   }
 }
@@ -106,7 +112,10 @@ try { $c.Open() } catch {
 function Emit($hw, $list) {
   foreach ($s in $hw.Sensors) {
     if ($s.Value -ne $null) {
-      [void]$list.Add([ordered]@{ id = $s.Identifier.ToString(); n = $s.Name; h = $hw.Name; ht = $hw.HardwareType.ToString(); t = $s.SensorType.ToString(); v = [double]$s.Value })
+      # ConvertTo-Json writes NaN and Infinity as bare words, which isn't JSON.
+      $v = [double]$s.Value
+      if ([double]::IsNaN($v) -or [double]::IsInfinity($v)) { continue }
+      [void]$list.Add([ordered]@{ id = $s.Identifier.ToString(); n = $s.Name; h = $hw.Name; ht = $hw.HardwareType.ToString(); t = $s.SensorType.ToString(); v = $v })
     }
   }
   foreach ($sub in $hw.SubHardware) { Emit $sub $list }
@@ -134,34 +143,72 @@ type LHM struct {
 	status  string
 	dll     string
 	last    []Reading
-	reqs    chan chan []lhmSensor
-	attempt int
-	kick    chan struct{}
+	lastAt  time.Time     // when last was read
+	took    time.Duration // how long the sidecar needed for it
+	fresh   chan struct{} // closed and replaced whenever last is updated
+	wake    chan struct{} // closed and replaced by Restart and SetPaused
+	exited  chan struct{} // closed once the running sidecar is gone; nil when none runs
+	ready   bool          // the sidecar is up and takes requests
 	paused  bool
+	reqs    chan struct{}
+	attempt int
 }
 
+const (
+	// staleAfter is how long the last readings are shown without a new
+	// answer. After that a stopped or paused sidecar shows nothing rather
+	// than a frozen temperature that looks live.
+	staleAfter = 15 * time.Second
+	// pollWait is how long Poll holds the hub up for a fresh answer.
+	pollWait = 1500 * time.Millisecond
+	// badLines is how many unreadable answers in a row restart the sidecar.
+	badLines = 3
+)
+
 // SetPaused stops the sidecar (releasing its DLLs so they can be replaced)
-// or lets it start again.
+// or lets it start again. Pausing returns once the sidecar process is gone,
+// so the caller can replace the library straight away.
 func (l *LHM) SetPaused(p bool) {
 	l.mu.Lock()
 	l.paused = p
+	l.wakeLocked()
+	exited := l.exited
 	l.mu.Unlock()
-	l.Restart()
+	if !p || exited == nil {
+		return
+	}
+	select {
+	case <-exited:
+	case <-time.After(10 * time.Second):
+		logx.Warn("sensors: the sensor helper was still running 10 s after it was paused; its files may still be in use")
+	}
 }
 
-func (l *LHM) isPaused() bool { l.mu.Lock(); defer l.mu.Unlock(); return l.paused }
-
 func NewLHM(dllHint func() string) *LHM {
-	return &LHM{dllHint: dllHint, status: "not started", reqs: make(chan chan []lhmSensor), kick: make(chan struct{}, 1)}
+	return &LHM{dllHint: dllHint, status: "not started", reqs: make(chan struct{}, 1),
+		fresh: make(chan struct{}), wake: make(chan struct{})}
 }
 
 // Restart stops the sidecar and starts a fresh one right away (after the
 // library was replaced or the driver was installed).
 func (l *LHM) Restart() {
-	select {
-	case l.kick <- struct{}{}:
-	default:
-	}
+	l.mu.Lock()
+	l.wakeLocked()
+	l.mu.Unlock()
+}
+
+// wakeLocked interrupts whatever the supervisor is waiting for. The channel
+// is replaced each time, so a request made before a sidecar was started
+// can't restart that one again.
+func (l *LHM) wakeLocked() {
+	close(l.wake)
+	l.wake = make(chan struct{})
+}
+
+func (l *LHM) state() (wake chan struct{}, paused bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.wake, l.paused
 }
 
 var errKicked = errors.New("restart requested")
@@ -193,7 +240,14 @@ var psErrRe = regexp.MustCompile(`<S S="Error">(.*?)</S>`)
 
 func (l *LHM) Name() string { return "LibreHardwareMonitor" }
 
-func (l *LHM) Status() string { l.mu.Lock(); defer l.mu.Unlock(); return l.status }
+func (l *LHM) Status() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.status == "ok" && !l.lastAt.IsZero() && time.Since(l.lastAt) > staleAfter {
+		return "starting: waiting for the sensor helper to answer (the old readings are stale and hidden)"
+	}
+	return l.status
+}
 
 func (l *LHM) setStatus(s string) {
 	l.mu.Lock()
@@ -205,11 +259,13 @@ func (l *LHM) setStatus(s string) {
 }
 
 // FindLHM looks for LibreHardwareMonitorLib.dll: the folder set in
-// Settings, then the copy the one-click setup installed, then copies next to
-// Phosphor or from a LibreHardwareMonitor install. Copies older than 0.9.5
-// are skipped: those load the WinRing0 driver (CVE-2020-14979).
+// Settings, then the copy the one-click setup installed in the protected
+// folder, then a LibreHardwareMonitor install in Program Files. Phosphor
+// runs as administrator, so a copy anywhere a program can write without
+// elevation (%APPDATA%, next to the exe) is never loaded. Copies older than
+// 0.9.5 are skipped: those load the WinRing0 driver (CVE-2020-14979).
 func FindLHM(hint string) string {
-	p, _ := findLHM(hint)
+	p, _, _ := findLHM(hint)
 	return p
 }
 
@@ -217,40 +273,43 @@ func FindLHM(hint string) string {
 // WinRing0.
 var minLHM = [3]uint16{0, 9, 5}
 
-// findLHM also returns the newest too-old copy it skipped, for the status line.
-func findLHM(hint string) (string, string) {
+const lhmDLL = "LibreHardwareMonitorLib.dll"
+
+// findLHM also returns, for the status line, the newest too-old copy it
+// skipped and a copy it ignored because of where it sits.
+func findLHM(hint string) (dll, tooOld, untrusted string) {
 	var cands []string
 	if hint != "" {
-		if filepath.Ext(hint) == "" {
-			hint = filepath.Join(hint, "LibreHardwareMonitorLib.dll")
+		if st, err := os.Stat(hint); (err == nil && st.IsDir()) || filepath.Ext(hint) == "" {
+			hint = filepath.Join(hint, lhmDLL)
 		}
 		cands = append(cands, hint)
 	}
-	if v := os.Getenv("APPDATA"); v != "" { // where the one-click setup puts it
-		base := filepath.Join(v, "Phosphor", "lhm")
-		cands = append(cands, filepath.Join(base, "LibreHardwareMonitorLib.dll"))
+	if base, err := secdir.Sub("lhm"); err == nil { // where the one-click setup puts it
+		cands = append(cands, filepath.Join(base, lhmDLL))
 		if subs, err := os.ReadDir(base); err == nil {
 			for _, d := range subs {
 				if d.IsDir() {
-					cands = append(cands, filepath.Join(base, d.Name(), "LibreHardwareMonitorLib.dll"))
+					cands = append(cands, filepath.Join(base, d.Name(), lhmDLL))
 				}
 			}
 		}
-		cands = append(cands, filepath.Join(v, "FrostPanel", "lhm", "LibreHardwareMonitorLib.dll")) // pre-rename installs
 	}
-	if exe, err := os.Executable(); err == nil {
-		d := filepath.Dir(exe)
-		cands = append(cands, filepath.Join(d, "lhm", "LibreHardwareMonitorLib.dll"), filepath.Join(d, "LibreHardwareMonitorLib.dll"))
-	}
-	for _, env := range []string{"ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"} {
-		if v := os.Getenv(env); v != "" {
-			cands = append(cands, filepath.Join(v, "LibreHardwareMonitor", "LibreHardwareMonitorLib.dll"))
+	// The known-folder API, not %ProgramFiles%: the user can set that variable.
+	for _, id := range []*windows.KNOWNFOLDERID{windows.FOLDERID_ProgramFiles, windows.FOLDERID_ProgramFilesX86} {
+		if v, err := windows.KnownFolderPath(id, 0); err == nil {
+			cands = append(cands, filepath.Join(v, "LibreHardwareMonitor", lhmDLL))
 		}
 	}
-	tooOld := ""
 	for _, c := range cands {
 		st, err := os.Stat(c)
 		if err != nil || st.IsDir() {
+			continue
+		}
+		if !secdir.Trusted(c) {
+			if untrusted == "" {
+				untrusted = c
+			}
 			continue
 		}
 		if v, ok := fileVersion(c); ok && versionLess(v, minLHM) {
@@ -260,9 +319,33 @@ func findLHM(hint string) (string, string) {
 			}
 			continue
 		}
-		return c, ""
+		dll = c
+		break
 	}
-	return "", tooOld
+	// Installs made before the protected folder existed are left where they
+	// are, unused.
+	if dll == "" && untrusted == "" {
+		if v := os.Getenv("APPDATA"); v != "" {
+			if old := filepath.Join(v, "Phosphor", "lhm", lhmDLL); isFile(old) {
+				untrusted = old
+			}
+		}
+	}
+	if untrusted != "" {
+		if _, dup := untrustedWarned.LoadOrStore(strings.ToLower(untrusted), true); !dup {
+			logx.Warn("sensors: not using %s. Phosphor runs as administrator and now loads the sensor library only from a protected folder, which other programs can't write to. Set sensors up again: Settings, \"Download & set up sensors\"", untrusted)
+		}
+	}
+	return dll, tooOld, untrusted
+}
+
+// untrustedWarned keeps the warning above to once per copy: findLHM runs
+// every few seconds while nothing is found.
+var untrustedWarned sync.Map
+
+func isFile(p string) bool {
+	st, err := os.Stat(p)
+	return err == nil && !st.IsDir()
 }
 
 func versionLess(a, b [3]uint16) bool {
@@ -287,7 +370,8 @@ func fileVersion(path string) ([3]uint16, bool) {
 	}
 	var fi *windows.VS_FIXEDFILEINFO
 	var n uint32
-	if err := windows.VerQueryValue(unsafe.Pointer(&buf[0]), `\`, unsafe.Pointer(&fi), &n); err != nil || fi == nil || n == 0 {
+	if err := windows.VerQueryValue(unsafe.Pointer(&buf[0]), `\`, unsafe.Pointer(&fi), &n); err != nil || fi == nil ||
+		uintptr(n) < unsafe.Sizeof(*fi) { // a short block would be read past its end
 		return zero, false
 	}
 	return [3]uint16{uint16(fi.FileVersionMS >> 16), uint16(fi.FileVersionMS), uint16(fi.FileVersionLS >> 16)}, true
@@ -301,35 +385,78 @@ func LHMVersion(path string) string {
 	return ""
 }
 
+// Start runs the supervisor. It is outside the app's crash wrapper, so a
+// panic in it is logged and it is started again, waiting longer each time.
 func (l *LHM) Start(ctx context.Context) error {
-	go l.supervise(ctx)
+	go func() {
+		delay := 5 * time.Second
+		for !l.supervise(ctx) {
+			if !sleep(ctx, delay) {
+				return
+			}
+			if delay < 5*time.Minute {
+				delay *= 2
+			}
+		}
+	}()
 	return nil
 }
 
-func (l *LHM) supervise(ctx context.Context) {
+// shells lists the PowerShells to try, by full path so neither PATH nor the
+// current folder is searched. Windows PowerShell loads the .NET Framework
+// build; PowerShell 7, if installed in Program Files, is tried for the
+// .NET 8+ builds.
+func shells() []string {
+	out := []string{secdir.System("WindowsPowerShell", "v1.0", "powershell.exe")}
+	if pf, err := windows.KnownFolderPath(windows.FOLDERID_ProgramFiles, 0); err == nil {
+		if p := filepath.Join(pf, "PowerShell", "7", "pwsh.exe"); isFile(p) && secdir.Trusted(p) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// psEnv is the environment for a PowerShell child: no profiler hooks, and
+// modules only from PowerShell's own folder, so one planted in the user's
+// Documents can't stand in for a cmdlet.
+func psEnv(shell string, extra ...string) []string {
+	env := append(secdir.CleanEnv(), "PSModulePath="+filepath.Join(filepath.Dir(shell), "Modules"))
+	return append(env, extra...)
+}
+
+// supervise keeps a sidecar running until ctx ends. It reports false if it
+// stopped because of a panic.
+func (l *LHM) supervise(ctx context.Context) (finished bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			logx.Error("sensors: the LibreHardwareMonitor supervisor crashed: %v\n%s", r, debug.Stack())
+			l.setStatus(fmt.Sprintf("stopped: internal error: %v (restarting)", r))
+		}
+	}()
 	backoff := 2 * time.Second
 	for ctx.Err() == nil {
-		if l.isPaused() {
+		wake, paused := l.state()
+		if paused {
 			l.setStatus("paused while the sensor library is updated")
 			select {
 			case <-ctx.Done():
-				return
-			case <-l.kick:
-			case <-time.After(time.Second):
+			case <-wake:
 			}
 			continue
 		}
-		dll, tooOld := findLHM(l.dllHint())
+		dll, tooOld, untrusted := findLHM(l.dllHint())
 		if dll == "" {
-			if tooOld != "" {
+			switch {
+			case tooOld != "":
 				l.setStatus("the LibreHardwareMonitor copy found (" + tooOld + ") is older than 0.9.5 and uses the insecure WinRing0 driver, so Phosphor won't load it. Click \"Download & set up sensors\" in Settings")
-			} else {
+			case untrusted != "":
+				l.setStatus("sensors need to be set up again: the sensor library now lives in a protected folder, and the copy at " + untrusted + " is no longer used. Click \"Download & set up sensors\" in Settings")
+			default:
 				l.setStatus("LibreHardwareMonitorLib.dll not found, so temperatures, clocks and fan speeds are unavailable (see Settings)")
 			}
 			select {
 			case <-ctx.Done():
-				return
-			case <-l.kick:
+			case <-wake:
 			case <-time.After(5 * time.Second):
 			}
 			continue
@@ -338,16 +465,10 @@ func (l *LHM) supervise(ctx context.Context) {
 		l.dll = dll
 		l.mu.Unlock()
 		started := time.Now()
-		// Windows PowerShell loads the .NET Framework build; PowerShell 7
-		// (pwsh), if installed, is tried for the .NET 8+ builds.
-		shells := []string{"powershell.exe"}
-		if p, err := exec.LookPath("pwsh.exe"); err == nil {
-			shells = append(shells, p)
-		}
-		shell := shells[l.attempt%len(shells)]
-		err := l.runOnce(ctx, dll, shell)
+		sh := shells()
+		err := l.runOnce(ctx, wake, dll, sh[l.attempt%len(sh)])
 		if ctx.Err() != nil {
-			return
+			break
 		}
 		if errors.Is(err, errKicked) {
 			l.setStatus("restarting")
@@ -361,13 +482,18 @@ func (l *LHM) supervise(ctx context.Context) {
 		if time.Since(started) > time.Minute {
 			backoff = 2 * time.Second
 		}
-		if !sleep(ctx, backoff) {
-			return
+		select {
+		case <-ctx.Done():
+		case <-wake: // Restart or SetPaused: don't sit out the rest of the wait
+			backoff = 2 * time.Second
+			continue
+		case <-time.After(backoff):
 		}
 		if backoff < time.Minute {
 			backoff *= 2
 		}
 	}
+	return true
 }
 
 func encodePS(s string) string {
@@ -379,12 +505,11 @@ func encodePS(s string) string {
 	return base64.StdEncoding.EncodeToString(b)
 }
 
-// sidecarArgs runs the sensor script from a readable .ps1 file next to the
-// LibreHardwareMonitor copy. A hidden PowerShell started with
-// -EncodedCommand is exactly what malware does, and Windows Defender's
-// behaviour monitoring flags it; a plain -File with the script on disk is
-// transparent and doesn't trip it. Falls back to the encoded form only if
-// the file can't be written.
+// sidecarArgs runs the sensor script from a readable .ps1 file in the
+// protected folder. A hidden PowerShell started with -EncodedCommand is
+// exactly what malware does, and Windows Defender's behaviour monitoring
+// flags it; a plain -File with the script on disk is transparent and doesn't
+// trip it. Falls back to the encoded form only if the file can't be written.
 func sidecarArgs() []string {
 	args := []string{"-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass"}
 	if inlineOnly.Load() {
@@ -412,16 +537,13 @@ func blockedByPolicy(stderr string) bool {
 	return false
 }
 
-// writeSidecarScript writes lhmScript to %APPDATA%\Phosphor\lhm\phosphor-sensors.ps1
-// (only when it differs) and returns the path. The file is in the same
-// folder Phosphor already loads LibreHardwareMonitorLib from.
+// writeSidecarScript writes lhmScript to phosphor-sensors.ps1 in the
+// protected folder (only when it differs) and returns the path. The elevated
+// PowerShell runs this file, so it must not sit where another program of the
+// same user could rewrite it between the write and the start.
 func writeSidecarScript() (string, error) {
-	dir, err := os.UserConfigDir()
+	dir, err := secdir.Dir()
 	if err != nil {
-		return "", err
-	}
-	dir = filepath.Join(dir, "Phosphor", "lhm")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
 	p := filepath.Join(dir, "phosphor-sensors.ps1")
@@ -436,7 +558,27 @@ func writeSidecarScript() (string, error) {
 	return p, nil
 }
 
-func (l *LHM) runOnce(ctx context.Context, dll, shell string) error {
+// runOnce runs one sidecar until it fails, ctx ends, or wake is closed
+// (errKicked).
+func (l *LHM) runOnce(ctx context.Context, wake chan struct{}, dll, shell string) error {
+	// Register the run, unless a restart or pause arrived since the
+	// supervisor last looked: SetPaused either sees this sidecar and waits
+	// for it, or stops it here before it starts.
+	exited := make(chan struct{})
+	l.mu.Lock()
+	if l.paused || l.wake != wake {
+		l.mu.Unlock()
+		return errKicked
+	}
+	l.exited = exited
+	l.mu.Unlock()
+	defer func() { // runs last, after the process is gone
+		l.mu.Lock()
+		l.ready, l.exited = false, nil
+		l.mu.Unlock()
+		close(exited)
+	}()
+
 	cctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, shell, sidecarArgs()...)
@@ -444,20 +586,25 @@ func (l *LHM) runOnce(ctx context.Context, dll, shell string) error {
 	if l.Controllers != nil && !l.Controllers() {
 		controllers = "0"
 	}
-	cmd.Env = append(os.Environ(), "FP_LHM_DLL="+dll, "FP_LHM_CONTROLLERS="+controllers)
+	cmd.Env = psEnv(shell, "FP_LHM_DLL="+dll, "FP_LHM_CONTROLLERS="+controllers)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000} // CREATE_NO_WINDOW
+	// Once the process is gone, don't wait on a pipe a descendant still holds.
+	cmd.WaitDelay = 3 * time.Second
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return err
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		stdin.Close()
 		return err
 	}
 	var stderr limitedBuf
 	cmd.Stderr = &stderr
 	l.setStatus("starting (" + dll + ")")
 	if err := cmd.Start(); err != nil {
+		stdin.Close()
+		stdout.Close()
 		return err
 	}
 	// Closing stdin lets the script close the library cleanly. If it is
@@ -469,9 +616,14 @@ func (l *LHM) runOnce(ctx context.Context, dll, shell string) error {
 		go func() { _ = cmd.Wait(); close(done) }()
 		select {
 		case <-done:
+			return
 		case <-time.After(3 * time.Second):
-			cancel()
-			<-done
+		}
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(cmd.WaitDelay + 2*time.Second):
+			logx.Warn("sensors: the sensor helper did not exit after being killed")
 		}
 	}()
 
@@ -501,61 +653,89 @@ func (l *LHM) runOnce(ctx context.Context, dll, shell string) error {
 		}
 	case <-time.After(45 * time.Second):
 		return fmt.Errorf("sidecar start timed out")
+	case <-wake:
+		return errKicked
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+	l.mu.Lock()
+	l.ready = true
+	l.mu.Unlock()
 	l.setStatus("ok")
+	bad := 0
 	for {
-		var reply chan []lhmSensor
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-l.kick:
+		case <-wake:
 			return errKicked
-		case reply = <-l.reqs:
+		case _, ok := <-lines: // nothing was asked
+			if !ok {
+				return fmt.Errorf("sidecar exited: %s", cleanPSError(stderr.String()))
+			}
+			continue
+		case <-l.reqs:
 		}
+		asked := time.Now()
 		if _, err := io.WriteString(stdin, "\n"); err != nil {
-			close(reply)
 			return err
 		}
+		// The answer is stored here, not by Poll: on a slow PC it arrives
+		// after Poll has given up waiting, and would otherwise be lost.
 		select {
 		case ln, ok := <-lines:
 			if !ok {
-				close(reply)
 				return fmt.Errorf("sidecar exited: %s", cleanPSError(stderr.String()))
 			}
-			var rows []lhmSensor
-			if err := json.Unmarshal([]byte(ln), &rows); err != nil {
-				close(reply)
-				return fmt.Errorf("bad sidecar output: %v", err)
+			rows, err := parseRows(ln)
+			if err != nil {
+				// One odd line isn't worth a restart (which takes seconds).
+				if bad++; bad >= badLines {
+					return fmt.Errorf("bad sidecar output: %v", err)
+				}
+				logx.Debug("sensors: skipping an unreadable line from the sensor helper: %v", err)
+				continue
 			}
-			reply <- rows
+			bad = 0
+			l.store(mapLHM(rows), time.Since(asked))
 		case <-time.After(10 * time.Second):
-			close(reply)
 			return fmt.Errorf("sidecar stopped answering")
+		case <-wake:
+			return errKicked
+		case <-ctx.Done():
+			return ctx.Err()
 		}
 	}
+}
+
+func (l *LHM) store(r []Reading, took time.Duration) {
+	l.mu.Lock()
+	l.last, l.lastAt, l.took = r, time.Now(), took
+	close(l.fresh)
+	l.fresh = make(chan struct{})
+	l.mu.Unlock()
 }
 
 // Poll asks the sidecar for fresh values without ever blocking the hub for
 // long; if it's busy or down, the previous values are reused briefly.
 func (l *LHM) Poll() []Reading {
-	reply := make(chan []lhmSensor, 1)
-	select {
-	case l.reqs <- reply:
-	case <-time.After(50 * time.Millisecond):
+	l.mu.Lock()
+	ready, fresh, slow := l.ready, l.fresh, l.took > pollWait/2
+	l.mu.Unlock()
+	if !ready {
 		return l.cached()
 	}
 	select {
-	case rows, ok := <-reply:
-		if ok {
-			r := mapLHM(rows)
-			l.mu.Lock()
-			l.last = r
-			l.mu.Unlock()
-			return r
+	case l.reqs <- struct{}{}:
+	default: // one is already waiting
+	}
+	// A sidecar that takes long to answer isn't waited for: every tick would
+	// stall. Its answers still land in l.last, one tick late.
+	if !slow {
+		select {
+		case <-fresh:
+		case <-time.After(pollWait):
 		}
-	case <-time.After(1500 * time.Millisecond):
 	}
 	return l.cached()
 }
@@ -563,6 +743,9 @@ func (l *LHM) Poll() []Reading {
 func (l *LHM) cached() []Reading {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.last != nil && time.Since(l.lastAt) > staleAfter {
+		l.last = nil
+	}
 	return l.last
 }
 
