@@ -5,8 +5,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -419,26 +421,32 @@ func (w *window) open() {
 func (w *window) host(done chan<- bool) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	// The browser profile records the page's address, token included, and
-	// the elevated WebView2 reads its settings from it: it lives in the
-	// protected folder. The one older builds kept in %APPDATA% is removed.
-	_ = os.RemoveAll(filepath.Join(w.dataDir, "webview"))
-	profile, err := secdir.Sub("webview" + strings.TrimPrefix(filepath.Base(w.dataDir), "Phosphor"))
-	if err != nil {
-		logx.Warn("no protected folder for the window's profile: %v", err)
-		w.mu.Lock()
-		w.opening, w.stuck = false, false
-		w.mu.Unlock()
-		done <- false
-		return
+	// WebView2's browser process doesn't get Phosphor's admin rights, so its
+	// profile has to be a folder the user can write, and other programs can
+	// read it too. The token is therefore never part of an address (the
+	// profile's history would keep it): the page is opened without it and
+	// gets it from a script instead.
+	if d, err := secdir.Dir(); err == nil {
+		_ = os.RemoveAll(filepath.Join(d, "webview"+strings.TrimPrefix(filepath.Base(w.dataDir), "Phosphor"))) // an earlier build's attempt
 	}
-	wv := webview2.NewWithOptions(webview2.WebViewOptions{
-		AutoFocus: true,
-		DataPath:  profile,
-		WindowOptions: webview2.WindowOptions{
-			Title: w.title, Width: 1280, Height: 820, IconId: appIconID, Center: true,
-		},
-	})
+	var wv webview2.WebView
+	func() {
+		// The binding dereferences a nil controller when WebView2 fails to
+		// start (profile not writable, runtime broken).
+		defer func() {
+			if r := recover(); r != nil {
+				logx.Warn("WebView2 couldn't start: %v", r)
+				wv = nil
+			}
+		}()
+		wv = webview2.NewWithOptions(webview2.WebViewOptions{
+			AutoFocus: true,
+			DataPath:  filepath.Join(w.dataDir, "webview"),
+			WindowOptions: webview2.WindowOptions{
+				Title: w.title, Width: 1280, Height: 820, IconId: appIconID, Center: true,
+			},
+		})
+	}()
 	w.mu.Lock()
 	late := w.stuck || w.closed // nobody wants this window any more
 	w.opening, w.stuck = false, false
@@ -453,7 +461,15 @@ func (w *window) host(done chan<- bool) {
 	if late {
 		wv.Destroy()
 	} else {
-		wv.Navigate(w.url)
+		page := w.url
+		if u, err := url.Parse(w.url); err == nil {
+			origin := u.Scheme + "://" + u.Host
+			tok, _ := json.Marshal(u.Query().Get("t"))
+			org, _ := json.Marshal(origin)
+			wv.Init(fmt.Sprintf("if(location.origin===%s)sessionStorage.setItem('fp_t',%s);", org, tok))
+			page = origin + "/"
+		}
+		wv.Navigate(page)
 	}
 	wv.Run()
 	if late {
