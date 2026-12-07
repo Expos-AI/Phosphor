@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -49,9 +50,13 @@ type extraScreen struct {
 	model  *panel.Model
 	cancel context.CancelFunc
 	lock   windows.Handle // the screen's single-instance mutex (0 = not held yet)
+	gone   bool           // dropped: a start still in flight must not bring it back
 	app    *app.App       // nil until the screen is running
 	link   *panel.Link
 }
+
+// errScreenGone ends a start that lost a race with the screen's removal.
+var errScreenGone = errors.New("the screen was removed while it was starting")
 
 func screenID(vid, pid uint16) string { return fmt.Sprintf("%04X:%04X", vid, pid) }
 
@@ -109,9 +114,11 @@ func (m *screenManager) load() {
 				logx.Info("screen %s was set up as a separate -device instance; this window drives it from now on", id)
 				ids = append(ids, id)
 			}
-			dropLegacyTask(v, p)
+			go dropLegacyTask(v, p) // schtasks can be slow; don't hold up the tray and window
 		}
-		_, _ = m.main.UpdateConfig(func(c *app.Config) { c.ExtraScreens, c.ExtraScreensAdopted = ids, true })
+		if _, err := m.main.UpdateConfig(func(c *app.Config) { c.ExtraScreens, c.ExtraScreensAdopted = ids, true }); err != nil {
+			logx.Warn("couldn't save the list of extra screens: %v", err)
+		}
 	}
 	for _, id := range ids {
 		if err := m.start(id, true); err != nil {
@@ -181,7 +188,7 @@ func (m *screenManager) start(id string, wait bool) error {
 		return fmt.Errorf("another Phosphor (started with -device %s) is driving this screen; exit it from its tray icon, then add the screen again", id)
 	}
 	logx.Warn("screen %s is held by a Phosphor started with -device; it joins this window when that one exits", id)
-	go func() {
+	m.goSafe("extra screen "+id, func() {
 		t := time.NewTicker(3 * time.Second)
 		defer t.Stop()
 		for {
@@ -192,13 +199,15 @@ func (m *screenManager) start(id string, wait bool) error {
 			}
 			if m.acquire(e) {
 				if err := m.run(ctx, e); err != nil {
-					logx.Error("extra screen %s: %v", id, err)
+					if !errors.Is(err, errScreenGone) {
+						logx.Error("extra screen %s: %v", id, err)
+					}
 					m.drop(e)
 				}
 				return
 			}
 		}
-	}()
+	})
 	return nil
 }
 
@@ -216,8 +225,12 @@ func (m *screenManager) acquire(e *extraScreen) bool {
 		return true // can't tell; drive it rather than leave it dark
 	}
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	if e.gone {
+		windows.CloseHandle(h)
+		return false
+	}
 	e.lock = h
-	m.mu.Unlock()
 	return true
 }
 
@@ -242,12 +255,18 @@ func (m *screenManager) run(ctx context.Context, e *extraScreen) error {
 	}
 	// Starting the old -device shortcut now brings up this window.
 	_ = os.WriteFile(filepath.Join(dir, "ui.url"), []byte(m.srv.URL), 0o600)
+	// Registered under the lock drop takes, so a removal that came in while
+	// the App was loading can't be followed by a late AddDisplay.
 	m.mu.Lock()
+	if e.gone {
+		m.mu.Unlock()
+		return errScreenGone
+	}
 	e.app, e.link = a, link
+	m.srv.AddDisplay(e.id, e.model.Name, a)
 	m.mu.Unlock()
 	m.goSafe("panel link "+e.id, func() { link.Run(ctx) })
 	m.goSafe("render loop "+e.id, func() { a.Run(ctx) })
-	m.srv.AddDisplay(e.id, e.model.Name, a)
 	logx.Info("driving extra screen %s (%s)", e.id, e.model)
 	return nil
 }
@@ -255,8 +274,9 @@ func (m *screenManager) run(ctx context.Context, e *extraScreen) error {
 // drop stops a screen and forgets it for this run.
 func (m *screenManager) drop(e *extraScreen) {
 	e.cancel()
-	m.srv.RemoveDisplay(e.id)
 	m.mu.Lock()
+	e.gone = true
+	m.srv.RemoveDisplay(e.id)
 	for i, x := range m.extras {
 		if x == e {
 			m.extras = append(m.extras[:i:i], m.extras[i+1:]...)
@@ -271,15 +291,22 @@ func (m *screenManager) drop(e *extraScreen) {
 	m.mu.Unlock()
 }
 
-// save writes the list of extra screens to the main config.
-func (m *screenManager) save() error {
-	m.mu.Lock()
-	ids := make([]string, 0, len(m.extras))
-	for _, e := range m.extras {
-		ids = append(ids, e.id)
-	}
-	m.mu.Unlock()
-	_, err := m.main.UpdateConfig(func(c *app.Config) { c.ExtraScreens = ids })
+// remember adds (or, with keep false, removes) a screen in the saved list.
+// The list is edited in place rather than rebuilt from the running screens,
+// so one that failed to start this time is still there at the next launch.
+func (m *screenManager) remember(id string, keep bool) error {
+	_, err := m.main.UpdateConfig(func(c *app.Config) {
+		ids := c.ExtraScreens[:0:0]
+		for _, x := range c.ExtraScreens {
+			if x != id {
+				ids = append(ids, x)
+			}
+		}
+		if keep {
+			ids = append(ids, id)
+		}
+		c.ExtraScreens = ids
+	})
 	return err
 }
 
@@ -293,28 +320,43 @@ func (m *screenManager) Add(id string) error {
 	if err := m.start(id, false); err != nil {
 		return err
 	}
-	if v, p, ok := parseScreenID(id); ok {
-		dropLegacyTask(v, p)
+	v, p, _ := parseScreenID(id) // start accepted it
+	if err := m.remember(screenID(v, p), true); err != nil {
+		m.stop(screenID(v, p))
+		return fmt.Errorf("couldn't save the screen list, so the screen wasn't added: %w", err)
 	}
-	return m.save()
+	dropLegacyTask(v, p)
+	return nil
 }
 
 // Remove implements app.ScreenManager.
 func (m *screenManager) Remove(id string) error {
+	id = strings.ToUpper(strings.TrimSpace(id))
+	if !m.stop(id) {
+		return fmt.Errorf("%s isn't one of your screens", id)
+	}
+	logx.Info("stopped driving extra screen %s (its settings and themes are kept)", id)
+	if err := m.remember(id, false); err != nil {
+		return fmt.Errorf("stopped the screen, but couldn't save the screen list (it will be back at the next start): %w", err)
+	}
+	return nil
+}
+
+// stop drops the screen with this id, if there is one.
+func (m *screenManager) stop(id string) bool {
 	m.mu.Lock()
 	var found *extraScreen
 	for _, e := range m.extras {
-		if e.id == strings.ToUpper(id) {
+		if e.id == id {
 			found = e
 		}
 	}
 	m.mu.Unlock()
 	if found == nil {
-		return fmt.Errorf("%s isn't one of your screens", id)
+		return false
 	}
 	m.drop(found)
-	logx.Info("stopped driving extra screen %s (its settings and themes are kept)", found.id)
-	return m.save()
+	return true
 }
 
 // Candidates implements app.ScreenManager: supported screens that are
