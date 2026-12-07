@@ -105,3 +105,132 @@ func (c *Controller) query(cmd, want byte) ([]byte, error) {
 	}
 	return nil, errors.New("the controller didn't answer the question")
 }
+
+const (
+	cmdGen1   = 0x52 // sent once after the queries, as the vendor's software does
+	cmdEffect = 0x35
+	cmdDirect = 0x40
+
+	modeDirect  = 0xFF
+	directApply = 0x80 // on the last packet of a zone: show what was sent
+	directMain  = 0x04 // the direct channel of the board's own lights
+	perPacket   = 20   // LEDs in one direct packet
+
+	// DefaultStrip is how many LEDs are written on each addressable header
+	// when nobody said how long the strip is. Colours sent past the end of
+	// a strip fall off it.
+	DefaultStrip = 120
+)
+
+// RGB is one light's colour.
+type RGB struct{ R, G, B uint8 }
+
+func (c *Controller) send(b ...byte) error {
+	pkt := make([]byte, reportLen)
+	pkt[0] = reportID
+	copy(pkt[1:], b)
+	return c.dev.Write(pkt, ioTimeout)
+}
+
+// effectChannels returns the effect channel of the mainboard zone and of
+// the first addressable header. Firmware "AULA3-AR32" numbers the headers
+// from 0 and puts the board after them; the others put the board first.
+func (c *Controller) effectChannels() (main, argb byte) {
+	if strings.HasPrefix(c.Info.Firmware, "AULA3-AR32") {
+		return byte(c.Info.ARGBHeaders), 0
+	}
+	if c.Info.MainboardLEDs == 0 {
+		return 0, 0
+	}
+	return 0, 1
+}
+
+// Direct puts every zone under this program's control: from here on the
+// lights show what Fill and Set send, until the PC is powered off or the
+// vendor's software takes over. Nothing is saved in the controller.
+func (c *Controller) Direct() error {
+	if err := c.send(cmdGen1, 0x53, 0x00, 0x01); err != nil {
+		return err
+	}
+	main, argb := c.effectChannels()
+	if c.Info.MainboardLEDs > 0 {
+		if err := c.send(cmdEffect, main, 0x00, 0x00, modeDirect); err != nil {
+			return err
+		}
+	}
+	for i := 0; i < c.Info.ARGBHeaders; i++ {
+		if err := c.send(cmdEffect, argb+byte(i), 0x00, 0x00, modeDirect); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// direct writes one zone's lights.
+func (c *Controller) direct(channel byte, leds []RGB) error {
+	for off := 0; off < len(leds); off += perPacket {
+		n := min(perPacket, len(leds)-off)
+		cmd := channel
+		if off+n == len(leds) {
+			cmd |= directApply
+		}
+		start := off
+		if start > 255 { // the offset is one byte; a flag carries the ninth bit
+			cmd |= 0x10
+			start -= 256
+		}
+		b := make([]byte, 0, 4+3*n)
+		b = append(b, cmdDirect, cmd, byte(start), byte(n))
+		for _, l := range leds[off : off+n] {
+			b = append(b, l.R, l.G, l.B)
+		}
+		if err := c.send(b...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// SetMainboard colours the board's own lights and 12 V headers, in the
+// controller's order (board lights first, headers last).
+func (c *Controller) SetMainboard(leds []RGB) error {
+	if len(leds) > c.Info.MainboardLEDs {
+		leds = leds[:c.Info.MainboardLEDs]
+	}
+	if len(leds) == 0 {
+		return nil
+	}
+	return c.direct(directMain, leds)
+}
+
+// SetHeader colours the strip on addressable header i (0-based).
+func (c *Controller) SetHeader(i int, leds []RGB) error {
+	if i < 0 || i >= c.Info.ARGBHeaders || len(leds) == 0 {
+		return nil
+	}
+	return c.direct(byte(i), leds)
+}
+
+// Fill makes everything one colour: the board, its headers and strip LEDs
+// on every addressable header.
+func (c *Controller) Fill(col RGB, strip int) error {
+	if strip <= 0 {
+		strip = DefaultStrip
+	}
+	one := func(n int) []RGB {
+		l := make([]RGB, n)
+		for i := range l {
+			l[i] = col
+		}
+		return l
+	}
+	if err := c.SetMainboard(one(c.Info.MainboardLEDs)); err != nil {
+		return err
+	}
+	for i := 0; i < c.Info.ARGBHeaders; i++ {
+		if err := c.SetHeader(i, one(strip)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
