@@ -431,6 +431,8 @@ $('#saveSettings').onclick = async () => {
     $('#settingsSaved').textContent = 'Saved ' + new Date().toLocaleTimeString();
   } catch (e) { fail(e); }
 };
+// The lights react at once: a tick that waits for "Save settings" looks broken.
+$('#s_lightSync').onchange = () => $('#saveSettings').click();
 $('#openData').onclick = () => api('open', { method: 'POST' });
 
 // ---------- theme editor ----------
