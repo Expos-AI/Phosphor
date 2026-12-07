@@ -639,11 +639,13 @@ func (l layout) place(r *Renderer, wd *Widget, c Context) geom {
 // bound keeps a scaled widget within sight of the canvas. Gradient sources
 // and scaled images are allocated at the widget's size, so a theme designed
 // at 64x64 with a 4096-wide widget would otherwise ask a 1920-wide screen
-// for a 120000-pixel layer. No real widget is twice as large as the screen.
+// for a 120000-pixel layer. The limit is on the longer side for both axes: on
+// a 1920x480 strip a 16:9 picture showing its middle band is 1080 tall.
 func (l layout) bound(g geom) geom {
-	far := 8 * math.Max(l.w, l.h)
+	side := math.Max(l.w, l.h)
+	far := 8 * side
 	g.x, g.y = clampTo(g.x, -far, far), clampTo(g.y, -far, far)
-	g.w, g.h = clampTo(g.w, -2*l.w, 2*l.w), clampTo(g.h, -2*l.h, 2*l.h)
+	g.w, g.h = clampTo(g.w, -4*side, 4*side), clampTo(g.h, -4*side, 4*side)
 	return g
 }
 

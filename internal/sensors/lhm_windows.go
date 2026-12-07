@@ -285,7 +285,10 @@ func findLHM(hint string) (dll, tooOld, untrusted string) {
 		}
 		cands = append(cands, hint)
 	}
-	if base, err := secdir.Sub("lhm"); err == nil { // where the one-click setup puts it
+	// Where the one-click setup puts it. Not created here: setup swaps the
+	// whole folder in, and one made in between would be in its way.
+	if dir, err := secdir.Dir(); err == nil {
+		base := filepath.Join(dir, "lhm")
 		cands = append(cands, filepath.Join(base, lhmDLL))
 		if subs, err := os.ReadDir(base); err == nil {
 			for _, d := range subs {
@@ -421,6 +424,11 @@ func shells() []string {
 // Documents can't stand in for a cmdlet.
 func psEnv(shell string, extra ...string) []string {
 	env := append(secdir.CleanEnv(), "PSModulePath="+filepath.Join(filepath.Dir(shell), "Modules"))
+	// Add-Type compiles through the temp folder and loads the result; the
+	// user's own Temp can be written by any program.
+	if tmp, err := secdir.Sub("tmp"); err == nil {
+		env = append(env, "TEMP="+tmp, "TMP="+tmp)
+	}
 	return append(env, extra...)
 }
 

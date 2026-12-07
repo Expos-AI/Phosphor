@@ -259,6 +259,37 @@ func taskExe(name string) (string, error) {
 	return filepath.Join(d, "Phosphor.exe"), err
 }
 
+// sameAsSelf reports whether the file at path is the running exe or has the
+// same content.
+func sameAsSelf(path string) bool {
+	if self == nil {
+		return false
+	}
+	si, err := self.Stat()
+	if err != nil {
+		return false
+	}
+	di, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	if os.SameFile(si, di) {
+		return true // started from the copy
+	}
+	if di.Size() != si.Size() {
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	a, b := sha256.New(), sha256.New()
+	_, aerr := io.Copy(a, io.NewSectionReader(self, 0, si.Size()))
+	_, berr := io.Copy(b, f)
+	return aerr == nil && berr == nil && bytes.Equal(a.Sum(nil), b.Sum(nil))
+}
+
 // protectExe makes the protected copy match the running exe (the one the
 // user approved at the UAC prompt) and returns the copy's path.
 func protectExe() (string, error) {
@@ -274,21 +305,8 @@ func protectExe() (string, error) {
 		return "", err
 	}
 	src := func() io.Reader { return io.NewSectionReader(self, 0, si.Size()) }
-	if di, err := os.Stat(dst); err == nil {
-		if os.SameFile(si, di) {
-			return dst, nil // started from the copy
-		}
-		if di.Size() == si.Size() {
-			if f, err := os.Open(dst); err == nil {
-				a, b := sha256.New(), sha256.New()
-				_, aerr := io.Copy(a, src())
-				_, berr := io.Copy(b, f)
-				f.Close()
-				if aerr == nil && berr == nil && bytes.Equal(a.Sum(nil), b.Sum(nil)) {
-					return dst, nil
-				}
-			}
-		}
+	if sameAsSelf(dst) {
+		return dst, nil
 	}
 	// Written under another name and renamed over, so the task never finds
 	// half an exe.
@@ -338,7 +356,9 @@ func originDir() string {
 // protected copy up to date with the exe that is running, and moves a task
 // from an older build (which ran the exe where it was unzipped) to the copy.
 func (w winPlatform) checkAutostart() {
-	if !w.Autostart() {
+	// Asked directly: the cached answer is "off" while a UI poll's own
+	// query is still running.
+	if on, err := taskExists(taskName); err != nil || !on {
 		return
 	}
 	dst, err := protectExe()

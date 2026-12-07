@@ -82,7 +82,10 @@ func copyTree(src, dst string) error {
 		}
 		target := filepath.Join(dst, rel)
 		if info.IsDir() {
-			if strings.EqualFold(rel, "lhm") {
+			// Not the sensor library (only loaded from the protected folder
+			// now), nor the browser profile and logs, which the old program
+			// may still hold open and nobody needs.
+			if strings.EqualFold(rel, "lhm") || strings.EqualFold(rel, "webview") || strings.EqualFold(rel, "logs") {
 				return filepath.SkipDir
 			}
 			return os.MkdirAll(target, 0o755)

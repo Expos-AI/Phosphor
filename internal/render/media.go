@@ -41,7 +41,7 @@ const (
 	// of GB, and running out of memory can't be recovered from), so the
 	// frames are counted before decoding.
 	maxGIFFrames     = 4000
-	gifDecodeBudget  = 256 << 20
+	gifDecodeBudget  = 1 << 30 // a minute of full-frame 1080p at 8 fps
 	gifFrameOverhead = 8 << 10 // image header and a local colour table
 )
 
@@ -109,8 +109,14 @@ func scanGIF(r io.Reader) (w, h, frames int, total int64) {
 				if !read(n) {
 					return
 				}
-				if string(b[:n]) == "NETSCAPE2.0" && block() < 0 {
-					return
+				if string(b[:n]) == "NETSCAPE2.0" {
+					// The decoder ends the extension at an empty first block.
+					switch block() {
+					case -1:
+						return
+					case 0:
+						continue
+					}
 				}
 			default:
 				return
@@ -397,7 +403,9 @@ func (v *videoStream) loop(ctx context.Context, ffmpeg, path string, w, h int, f
 		if ctx.Err() != nil {
 			return
 		}
-		if frames > 0 && time.Since(start) >= videoHealthy {
+		// A short clip that ffmpeg can't loop by itself ends after a second
+		// or more of frames: that is playing, not failing.
+		if frames >= fps || (frames > 0 && time.Since(start) >= videoHealthy) {
 			delay, logged = videoRetryMin, ""
 		}
 		v.setErr(err)

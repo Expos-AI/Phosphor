@@ -80,7 +80,7 @@ func (s *Server) handler() http.Handler {
 	mux := http.NewServeMux()
 	sub, _ := fs.Sub(webFS, "web")
 	static := http.FileServer(http.FS(sub))
-	mux.Handle("/", noCache(static))
+	mux.Handle("/", noCache(pageTypes(static)))
 	mux.HandleFunc("/api/", s.api)
 	return secHeaders(recoverPanics(s.hostCheck(mux)))
 }
@@ -124,12 +124,35 @@ func recoverPanics(h http.Handler) http.Handler {
 			if v == http.ErrAbortHandler {
 				panic(v) // net/http's own "drop this connection"
 			}
-			// The path only: the query carries the token.
-			logx.Error("http %s %q: panic: %v\n%s", r.Method, r.URL.Path, v, debug.Stack())
+			// The path only: the query carries the token. Once per problem:
+			// the page asks for a broken theme's preview several times a
+			// second, and the stacks would push everything else out of the log.
+			if firstPanic(r.URL.Path + "\x00" + fmt.Sprint(v)) {
+				logx.Error("http %s %q: panic: %v\n%s", r.Method, r.URL.Path, v, debug.Stack())
+			}
 			httpErr(w, http.StatusInternalServerError, fmt.Errorf("internal error (see the log)"))
 		}()
 		h.ServeHTTP(w, r)
 	})
+}
+
+var panicsSeen = struct {
+	sync.Mutex
+	m map[string]bool
+}{m: map[string]bool{}}
+
+// firstPanic reports whether this panic hasn't been logged yet.
+func firstPanic(key string) bool {
+	panicsSeen.Lock()
+	defer panicsSeen.Unlock()
+	if panicsSeen.m[key] {
+		return false
+	}
+	if len(panicsSeen.m) >= 256 {
+		clear(panicsSeen.m)
+	}
+	panicsSeen.m[key] = true
+	return true
 }
 
 // hostCheck refuses requests whose Host header isn't this server's own
@@ -144,6 +167,20 @@ func (s *Server) hostCheck(h http.Handler) http.Handler {
 		if r.Host != "127.0.0.1:"+port && r.Host != "localhost:"+port {
 			http.Error(w, "bad host", http.StatusForbidden)
 			return
+		}
+		h.ServeHTTP(w, r)
+	})
+}
+
+// pageTypes names the page's content types itself. The file server would
+// take them from the Windows registry, and with nosniff a PC where another
+// program rewrote the .css entry would refuse the stylesheet.
+func pageTypes(h http.Handler) http.Handler {
+	types := map[string]string{"": "text/html; charset=utf-8", ".html": "text/html; charset=utf-8",
+		".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8"}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if ct, ok := types[strings.ToLower(filepath.Ext(r.URL.Path))]; ok {
+			w.Header().Set("Content-Type", ct)
 		}
 		h.ServeHTTP(w, r)
 	})
@@ -191,7 +228,6 @@ var postOnly = map[string]bool{
 	"displays/add": true, "displays/remove": true, "panel/splash": true, "panel/reconnect": true,
 	"panel/pause": true, "panel/restart": true, "sensors/setup": true, "themes-restore": true,
 	"conflicts/close": true, "autostart": true, "crash/dismiss": true, "report": true, "open": true,
-	"themes/import": true,
 }
 
 func badMethod(w http.ResponseWriter, want string) {
@@ -305,6 +341,13 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 			httpErr(w, 400, fmt.Errorf("restarting the USB device needs Phosphor to run as administrator"))
 			return
 		}
+		// A second click while one repair runs would see the link paused by
+		// the first and leave it that way.
+		if !a.repairMu.TryLock() {
+			httpErr(w, http.StatusConflict, fmt.Errorf("a repair is already running"))
+			return
+		}
+		defer a.repairMu.Unlock()
 		logx.Info("user: restart USB device")
 		msg, err := func() (string, error) {
 			// Let go of the screen for the repair, then go back to how it
@@ -368,7 +411,9 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 	case path == "report":
 		u := reportURL(a)
 		logx.Info("user: opening a device report")
-		_ = a.Plat.OpenPath(u)
+		if err := a.Plat.OpenPath(u); err != nil {
+			logx.Warn("opening %q: %v", u, err)
+		}
 		writeJSON(w, u)
 	case path == "open":
 		target := a.DataDir
@@ -378,7 +423,9 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 		case "themes":
 			target = a.ThemesDir
 		}
-		_ = a.Plat.OpenPath(target)
+		if err := a.Plat.OpenPath(target); err != nil {
+			logx.Warn("opening %q: %v", target, err)
+		}
 		writeJSON(w, "ok")
 	case parts[0] == "themes":
 		s.themes(w, r, a, parts[1:])
@@ -464,7 +511,8 @@ func (s *Server) themes(w http.ResponseWriter, r *http.Request, a *App, parts []
 		}
 		return
 	}
-	if parts[0] == "import" && len(parts) == 1 {
+	// POST only: with any other method "import" is a theme's name.
+	if parts[0] == "import" && len(parts) == 1 && r.Method == http.MethodPost {
 		name, err := s.importTheme(r, a)
 		if err != nil {
 			httpErr(w, 400, err)
@@ -628,7 +676,16 @@ func (s *Server) upload(r *http.Request, a *App, t *render.Theme) (string, error
 		err = tooBig
 	}
 	if err == nil {
-		err = os.Rename(tmp, dst)
+		// Windows won't replace a file that is open, and the one being
+		// replaced is often playing: stop the decoders and try again.
+		for i := 0; ; i++ {
+			if err = os.Rename(tmp, dst); err == nil || i == 10 {
+				break
+			}
+			a.Renderer.Close()
+			a.editR.Close()
+			time.Sleep(150 * time.Millisecond)
+		}
 	}
 	if err != nil {
 		os.Remove(tmp)

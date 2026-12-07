@@ -176,7 +176,9 @@ func buildMasks(home, host, name string) []mask {
 	}
 	m = append(m, mask{instanceIDRe, "${1}<serial>"}, mask{devPathRe, "${1}<serial>"})
 	// The computer name before the user name: it often contains it.
-	if len(host) >= 3 {
+	// Not a short or everyday name: a PC called "USB" or "Screen" would
+	// blank that word out of every line.
+	if len(host) >= 4 && !commonWord[strings.ToLower(host)] {
 		m = append(m, mask{regexp.MustCompile(`(?i)\b` + regexp.QuoteMeta(host) + `\b`), "<computer>"})
 	}
 	if len(name) >= 2 {
@@ -186,6 +188,9 @@ func buildMasks(home, host, name string) []mask {
 }
 
 // Built once: Sanitize is called from concurrent HTTP handlers.
+var commonWord = map[string]bool{"user": true, "admin": true, "screen": true, "panel": true, "phosphor": true,
+	"windows": true, "desktop": true, "device": true, "theme": true, "sensor": true, "error": true}
+
 var masks = sync.OnceValue(func() []mask {
 	home, _ := os.UserHomeDir()
 	host, _ := os.Hostname()

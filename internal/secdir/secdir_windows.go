@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -65,10 +66,18 @@ func Sub(name ...string) (string, error) {
 	return p, os.MkdirAll(p, 0o700)
 }
 
+// held keeps the protected folder open for as long as Phosphor runs, without
+// sharing it for delete: nobody can rename it away and put another in its
+// place after it was checked.
+var held windows.Handle
+
 // ensure creates path locked down, or checks that an existing one can be
 // trusted. Users can create folders in ProgramData, so one that is already
-// there may have been planted: unless an administrator owns it, it is moved
-// aside and a fresh one is made.
+// there may have been planted, with files inside: unless it is exactly what
+// ensure makes (owned by an administrator, open to administrators and SYSTEM
+// only) it is moved aside and a fresh one is made. The check is on an open
+// handle, not on the name, so the folder can't be swapped between the check
+// and its use.
 func ensure(path string) error {
 	sd, err := windows.SecurityDescriptorFromString(sddl)
 	if err != nil {
@@ -78,62 +87,83 @@ func ensure(path string) error {
 	if err != nil {
 		return err
 	}
-	create := func() error {
+	for try := 0; ; try++ {
 		sa := &windows.SecurityAttributes{SecurityDescriptor: sd}
 		sa.Length = uint32(unsafe.Sizeof(*sa))
-		return windows.CreateDirectory(p16, sa)
-	}
-	err = create()
-	if err == nil {
-		return nil
-	}
-	if err != windows.ERROR_ALREADY_EXISTS {
-		return fmt.Errorf("creating %s: %w", path, err)
-	}
-	if !adminOwned(path) {
-		aside := fmt.Sprintf("%s.untrusted-%d", path, time.Now().Unix())
-		if err := os.Rename(path, aside); err != nil {
-			return fmt.Errorf("%s exists and isn't owned by an administrator, and it can't be moved aside: %w", path, err)
-		}
-		if err := create(); err != nil {
+		err := windows.CreateDirectory(p16, sa)
+		if err != nil && err != windows.ERROR_ALREADY_EXISTS {
 			return fmt.Errorf("creating %s: %w", path, err)
 		}
-		return nil
+		// A reparse point is opened as itself, not followed.
+		h, err := windows.CreateFile(p16, windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES,
+			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING,
+			windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+		if err == nil {
+			if lockedDown(h, true) {
+				held = h
+				return nil
+			}
+			windows.CloseHandle(h)
+		}
+		if try == 4 {
+			return fmt.Errorf("%s exists, isn't a folder only administrators can change, and couldn't be replaced", path)
+		}
+		aside := fmt.Sprintf("%s.untrusted-%d-%d", path, time.Now().UnixNano(), os.Getpid())
+		if err := os.Rename(path, aside); err != nil && !os.IsNotExist(err) {
+			time.Sleep(200 * time.Millisecond) // a file in it is open; try again
+		}
 	}
-	// Ours from an earlier run: put the DACL back in case it was loosened.
-	owner, _, _ := sd.Owner()
-	dacl, _, _ := sd.DACL()
-	return windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
-		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
-		owner, nil, dacl, nil)
 }
 
-// adminOwned reports whether path is a real folder (not a junction or
-// symlink) owned by Administrators or SYSTEM. A program without elevation
-// can only make itself the owner of what it creates.
-func adminOwned(path string) bool {
-	p16, err := windows.UTF16PtrFromString(path)
+var aceRe = regexp.MustCompile(`\(([^;)]*);[^)]*;([^;)]*)\)`)
+
+// lockedDown reports whether the open folder is a real folder (not a
+// junction or symlink) whose access list is its own (nothing inherited from
+// the parent) and lets in administrators and SYSTEM only and, with owner
+// set, whether one of those owns it. A program without elevation can neither
+// create that nor turn its own folder into it: it can't give a folder to
+// Administrators.
+func lockedDown(h windows.Handle, owner bool) bool {
+	var fi windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &fi); err != nil ||
+		fi.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 || fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return false
+	}
+	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
 		return false
 	}
-	attrs, err := windows.GetFileAttributes(p16)
-	if err != nil || attrs&windows.FILE_ATTRIBUTE_DIRECTORY == 0 || attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+	if owner {
+		o, _, err := sd.Owner()
+		if err != nil || o == nil || !(o.IsWellKnown(windows.WinBuiltinAdministratorsSid) || o.IsWellKnown(windows.WinLocalSystemSid)) {
+			return false
+		}
+	}
+	if c, _, err := sd.Control(); err != nil || c&windows.SE_DACL_PROTECTED == 0 || c&windows.SE_DACL_PRESENT == 0 {
 		return false
 	}
-	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
-	if err != nil {
+	// "…D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)": every entry must be for BA or SY.
+	_, dacl, ok := strings.Cut(sd.String(), "D:")
+	if !ok {
 		return false
 	}
-	owner, _, err := sd.Owner()
-	if err != nil || owner == nil {
+	aces := aceRe.FindAllStringSubmatch(dacl, -1)
+	if len(aces) == 0 || strings.Count(dacl, "(") != len(aces) {
 		return false
 	}
-	return owner.IsWellKnown(windows.WinBuiltinAdministratorsSid) || owner.IsWellKnown(windows.WinLocalSystemSid)
+	for _, a := range aces {
+		if a[2] != "BA" && a[2] != "SY" {
+			return false
+		}
+	}
+	return true
 }
 
 // Trusted reports whether a file may be loaded or run by the elevated
-// process: it must sit in the protected folder, in Program Files or in the
-// Windows folder, none of which a program can write without elevation.
+// process: it must sit in the protected folder or in Program Files, which a
+// program can't write without elevation. The Windows folder is not on the
+// list: it has subfolders any user can write (Temp, Tasks, tracing). System
+// programs are named by their full path with System instead.
 // Not elevated, everything is as trusted as the process itself.
 func Trusted(path string) bool {
 	if !windows.GetCurrentProcessToken().IsElevated() {
@@ -154,7 +184,7 @@ func Trusted(path string) bool {
 	if d, err := Dir(); err == nil {
 		roots = append(roots, d)
 	}
-	for _, id := range []*windows.KNOWNFOLDERID{windows.FOLDERID_ProgramFiles, windows.FOLDERID_ProgramFilesX86, windows.FOLDERID_Windows} {
+	for _, id := range []*windows.KNOWNFOLDERID{windows.FOLDERID_ProgramFiles, windows.FOLDERID_ProgramFilesX86} {
 		if p, err := windows.KnownFolderPath(id, 0); err == nil {
 			roots = append(roots, p)
 		}

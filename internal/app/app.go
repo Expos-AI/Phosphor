@@ -52,6 +52,8 @@ type App struct {
 	// older disk scan can't replace a newer theme. Taken before mu, never
 	// while holding it.
 	saveMu sync.Mutex
+	// repairMu: one "Repair USB device" at a time.
+	repairMu sync.Mutex
 
 	mu         sync.Mutex
 	themes     map[string]*render.Theme

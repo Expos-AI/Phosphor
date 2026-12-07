@@ -28,6 +28,14 @@ import (
 )
 
 func main() {
+	// DLLs asked for by name come from System32 only, never from the exe's
+	// folder, the current folder or PATH, which any program can write (the
+	// WebView2 binding asks for WebView2Loader.dll by name before using its
+	// built-in copy).
+	if err := windows.SetDefaultDllDirectories(windows.LOAD_LIBRARY_SEARCH_SYSTEM32); err != nil {
+		messageBox("Phosphor", "Can't restrict where Windows loads DLLs from: "+err.Error())
+		return
+	}
 	tray := flag.Bool("tray", false, "start in the notification area")
 	device := flag.String("device", "", "run a separate instance for only this screen (VID:PID, e.g. 345F:9132); normally extra screens are added in the window instead")
 	flag.Parse()
@@ -64,6 +72,15 @@ func main() {
 	// One instance only; a second launch just opens the first one's window.
 	mutex, err := windows.CreateMutex(nil, false, u16(`Local\Phosphor.SingleInstance`+suffix))
 	if err == windows.ERROR_ALREADY_EXISTS {
+		// Start with Windows runs its own copy of the exe. If that is what
+		// is running and this is another version, showing its window would
+		// leave the user on the old one without a word.
+		if copy, err := taskExe(taskName); err == nil {
+			if _, err := os.Stat(copy); err == nil && !sameAsSelf(copy) {
+				messageBox("Phosphor", "Another version of Phosphor is already running (the one Start with Windows starts).\n\nTo switch to this one: right-click the Phosphor icon near the clock, choose Exit, then start this file again.")
+				return
+			}
+		}
 		// The first one may still be starting: give it a few seconds.
 		for until := time.Now().Add(4 * time.Second); ; time.Sleep(500 * time.Millisecond) {
 			if err = showRunning(suffix); err == nil {
@@ -373,15 +390,6 @@ func (w *window) open() {
 	w.opening = true
 	w.mu.Unlock()
 
-	if p := plantedLoader(); p != "" {
-		// Loading it would run that file's code with admin rights.
-		logx.Warn("%s is in a folder any program can write, so the Phosphor window isn't used (delete the file to get it back); opening the UI in the default browser", p)
-		w.mu.Lock()
-		w.opening = false
-		w.mu.Unlock()
-		w.browser()
-		return
-	}
 	// The mutex is never held across the wait: close and later opens must
 	// not hang with a WebView2 that does.
 	done := make(chan bool, 1)
@@ -411,9 +419,22 @@ func (w *window) open() {
 func (w *window) host(done chan<- bool) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
+	// The browser profile records the page's address, token included, and
+	// the elevated WebView2 reads its settings from it: it lives in the
+	// protected folder. The one older builds kept in %APPDATA% is removed.
+	_ = os.RemoveAll(filepath.Join(w.dataDir, "webview"))
+	profile, err := secdir.Sub("webview" + strings.TrimPrefix(filepath.Base(w.dataDir), "Phosphor"))
+	if err != nil {
+		logx.Warn("no protected folder for the window's profile: %v", err)
+		w.mu.Lock()
+		w.opening, w.stuck = false, false
+		w.mu.Unlock()
+		done <- false
+		return
+	}
 	wv := webview2.NewWithOptions(webview2.WebViewOptions{
 		AutoFocus: true,
-		DataPath:  filepath.Join(w.dataDir, "webview"),
+		DataPath:  profile,
 		WindowOptions: webview2.WindowOptions{
 			Title: w.title, Width: 1280, Height: 820, IconId: appIconID, Center: true,
 		},

@@ -300,13 +300,37 @@ func gifFile(t *testing.T, sw, sh, fw, fh, n int) string {
 	return p
 }
 
+// An empty block right after "NETSCAPE2.0" ends that extension for the
+// decoder. The scan must agree, or the comment after it can be shaped to
+// swallow the trailer and hide every frame that follows.
+func TestGIFScanEmptyLoopBlock(t *testing.T) {
+	var b bytes.Buffer
+	b.WriteString("GIF89a")
+	b.Write([]byte{16, 0, 16, 0, 0x80, 0, 0, 0, 0, 0, 255, 255, 255})
+	b.Write([]byte{0x21, 0xFF, 11})
+	b.WriteString("NETSCAPE2.0")
+	b.WriteByte(0)
+	comment := bytes.Repeat([]byte{'x'}, 40)
+	comment[31], comment[32] = 0, 0x3B
+	b.Write([]byte{0x21, 0xFE, 40})
+	b.Write(comment)
+	b.WriteByte(0)
+	for i := 0; i < 5; i++ {
+		b.Write([]byte{0x2C, 0, 0, 0, 0, 16, 0, 16, 0, 0, 2, 1, 0, 0})
+	}
+	b.WriteByte(0x3B)
+	if _, _, frames, _ := scanGIF(bytes.NewReader(b.Bytes())); frames != 5 {
+		t.Errorf("the scan saw %d frames, want 5", frames)
+	}
+}
+
 func TestGIFBombRejected(t *testing.T) {
 	for _, c := range []struct {
 		sw, sh, fw, fh, n int
 		want              string
 	}{
 		{8192, 4096, 8192, 4096, 3000, "3000 frames at 8192x4096"}, // 100 GB decoded, 60 KB on disk
-		{8192, 4096, 8192, 4096, 9, "9 frames at 8192x4096"},       // over the byte budget alone
+		{8192, 4096, 8192, 4096, 40, "40 frames at 8192x4096"},     // over the byte budget alone
 		{16, 16, 1, 1, maxGIFFrames + 1, "4001 frames at 16x16"},   // over the frame count alone
 	} {
 		p := gifFile(t, c.sw, c.sh, c.fw, c.fh, c.n)

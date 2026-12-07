@@ -125,32 +125,3 @@ func showRunning(suffix string) error {
 	}
 	return nil
 }
-
-// plantedLoader returns the path of a WebView2Loader.dll that the WebView2
-// binding would load instead of its built-in copy (it asks for the DLL by
-// name, and Windows looks next to the exe, in the current folder and on PATH)
-// from a folder that isn't protected. "" when there is none.
-func plantedLoader() string {
-	if !windows.GetCurrentProcessToken().IsElevated() {
-		return ""
-	}
-	var dirs []string
-	if exe, err := os.Executable(); err == nil {
-		dirs = append(dirs, filepath.Dir(exe))
-	}
-	if wd, err := os.Getwd(); err == nil {
-		dirs = append(dirs, wd)
-	}
-	for _, d := range filepath.SplitList(os.Getenv("PATH")) {
-		if d != "" {
-			dirs = append(dirs, d)
-		}
-	}
-	for _, d := range dirs {
-		p := filepath.Join(d, "WebView2Loader.dll")
-		if _, err := os.Stat(p); err == nil && !secdir.Trusted(p) {
-			return p
-		}
-	}
-	return ""
-}
