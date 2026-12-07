@@ -51,6 +51,10 @@ type Config struct {
 	// paused) while Windows has the monitors off, and before sleep.
 	ScreenOffWithDisplay bool `json:"screenOffWithDisplay"`
 
+	// LightSync makes the motherboard's lights (ASUS Aura) take the colour
+	// of what this screen shows.
+	LightSync bool `json:"lightSync"`
+
 	// ExtraScreens are the screens driven besides the main one, as "VVVV:PPPP"
 	// USB ids. Each has its own settings and themes; only the main screen's
 	// config uses this list. ExtraScreensAdopted records that the folders of

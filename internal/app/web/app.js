@@ -392,7 +392,7 @@ $('#diagExport').onclick = () => {
 };
 
 // ---------- settings tab ----------
-const SET_FIELDS = ['fps', 'videoFps', 'quality', 'fahrenheit', 'smoothValues', 'carousel', 'carouselSeconds', 'nightMode', 'nightStart', 'nightEnd', 'nightBrightness', 'allowDeviceReset', 'closeTRCC', 'screenOffWithDisplay', 'healthCheck', 'verbose', 'lhmPath', 'ffmpegPath'];
+const SET_FIELDS = ['fps', 'videoFps', 'quality', 'fahrenheit', 'smoothValues', 'carousel', 'carouselSeconds', 'nightMode', 'nightStart', 'nightEnd', 'nightBrightness', 'allowDeviceReset', 'closeTRCC', 'screenOffWithDisplay', 'lightSync', 'healthCheck', 'verbose', 'lhmPath', 'ffmpegPath'];
 function fillSettings() {
   if (!S) return setTimeout(fillSettings, 300);
   const c = S.config;

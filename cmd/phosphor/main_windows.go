@@ -257,6 +257,7 @@ func main() {
 	safeGo("sensors", func() { hub.Run(ctx) })
 	safeGo("panel link", func() { link.Run(ctx) })
 	safeGo("render loop", func() { a.Run(ctx) })
+	safeGo("lights", func() { runLights(ctx, apps) })
 	win := &window{url: srv.URL, dataDir: dataDir, title: title}
 	var hintOnce sync.Once
 	win.onClosed = func() {
