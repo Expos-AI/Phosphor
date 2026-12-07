@@ -42,6 +42,7 @@ var (
 // usb_device {next, prev, filename[512], bus, descriptor, ...}.
 const (
 	lusbBusNext    = 0
+	lusbBusName    = 16
 	lusbBusDevices = 16 + 512
 	lusbDevNext    = 0
 	lusbDevDesc    = 16 + 512 + 8
@@ -95,12 +96,20 @@ func openLibusb0(vid, pid uint16, iface int) (*libusb0Device, error) {
 	bus, _, _ := procUsbGetBusses.Call()
 	var dev uintptr
 	seen := 0
-	for ; bus != 0 && dev == 0; bus = cword(bus, lusbBusNext) {
-		for d := cword(bus, lusbBusDevices); d != 0; d = cword(d, lusbDevNext) {
+	badLayout := errors.New("libusb0.dll has an unexpected layout (device descriptor not where expected)")
+	// The lists are libusb0's own; the counts only stop a damaged (circular)
+	// one from being walked forever.
+	for nb := 0; bus != 0 && dev == 0 && nb < 64; bus, nb = cword(bus, lusbBusNext), nb+1 {
+		// Check what can be checked before following a pointer read at our
+		// own offset: the bus name ("bus-0") is text in every libusb0.
+		if c := *(*byte)(unsafe.Add(cptr(bus), lusbBusName)); c < 0x20 || c > 0x7E {
+			return nil, badLayout
+		}
+		for d := cword(bus, lusbBusDevices); d != 0 && seen < 256; d = cword(d, lusbDevNext) {
 			desc := unsafe.Add(cptr(d), lusbDevDesc)
 			seen++
 			if *(*byte)(unsafe.Add(desc, 0)) != 18 || *(*byte)(unsafe.Add(desc, 1)) != 1 {
-				return nil, errors.New("libusb0.dll has an unexpected layout (device descriptor not where expected)")
+				return nil, badLayout
 			}
 			if *(*uint16)(unsafe.Add(desc, 8)) == vid && *(*uint16)(unsafe.Add(desc, 10)) == pid {
 				dev = d
@@ -132,7 +141,7 @@ func (d *libusb0Device) BulkWrite(ep byte, data []byte, timeout time.Duration) (
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.closed {
-		return 0, errors.New("closed")
+		return 0, errClosed
 	}
 	if len(data) == 0 {
 		return 0, nil

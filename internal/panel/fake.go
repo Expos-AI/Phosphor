@@ -22,8 +22,11 @@ type Fake struct {
 	Restarts    int
 	Reinstalls  int
 	Opens       int
-	Problem     uint32 // simulate a Device Manager error until reinstalled
-	VetoRestart bool   // simulate CM_Disable_DevNode being refused
+	Closes      int           // transports closed (each one counts once)
+	GoneOpens   int           // fail this many upcoming opens as "not on USB"
+	ReadDelay   time.Duration // make each read (so the handshake) take this long
+	Problem     uint32        // simulate a Device Manager error until reinstalled
+	VetoRestart bool          // simulate CM_Disable_DevNode being refused
 }
 
 func NewFake() *Fake { return &Fake{Present: true, PM: 6} }
@@ -43,8 +46,15 @@ func (f *Fake) Find() ([]DeviceRef, error) {
 func (f *Fake) Open(DeviceRef) (Transport, error) {
 	f.mu.Lock()
 	f.Opens++
+	gone := f.GoneOpens > 0
+	if gone {
+		f.GoneOpens--
+	}
 	f.mu.Unlock()
-	return &fakeT{f: f}, nil
+	if gone {
+		return nil, fmt.Errorf("simulated: no such device (%w)", ErrGone)
+	}
+	return &fakeT{f: f, done: make(chan struct{})}, nil
 }
 
 func (f *Fake) Reinstall(DeviceRef) error {
@@ -65,6 +75,7 @@ func (f *Fake) RestartDevice(DeviceRef) error {
 	}
 	f.Restarts++
 	f.FailWrites = 0
+	f.GoneOpens = 0
 	f.mu.Unlock()
 	return nil
 }
@@ -89,11 +100,16 @@ type fakeT struct {
 	pending []byte
 	need    int
 	hello   bool
+	closed  bool
+	done    chan struct{} // closed by Close
 }
 
 func (t *fakeT) Write(ep byte, data []byte, _ time.Duration) (int, error) {
 	t.f.mu.Lock()
 	defer t.f.mu.Unlock()
+	if t.closed {
+		return 0, errClosed
+	}
 	if t.f.GoneWrites > 0 {
 		t.f.GoneWrites--
 		return 0, fmt.Errorf("simulated: device not functioning (%w)", ErrGone)
@@ -121,7 +137,19 @@ func (t *fakeT) Write(ep byte, data []byte, _ time.Duration) (int, error) {
 
 func (t *fakeT) Read(ep byte, n int, _ time.Duration) ([]byte, error) {
 	t.f.mu.Lock()
+	d := t.f.ReadDelay
+	t.f.mu.Unlock()
+	if d > 0 {
+		select {
+		case <-t.done:
+		case <-time.After(d):
+		}
+	}
+	t.f.mu.Lock()
 	defer t.f.mu.Unlock()
+	if t.closed {
+		return nil, errClosed
+	}
 	if !t.hello {
 		return nil, errors.New("no request")
 	}
@@ -132,4 +160,14 @@ func (t *fakeT) Read(ep byte, n int, _ time.Duration) ([]byte, error) {
 }
 
 func (t *fakeT) ResetPipes() error { return nil }
-func (t *fakeT) Close() error      { return nil }
+
+func (t *fakeT) Close() error {
+	t.f.mu.Lock()
+	defer t.f.mu.Unlock()
+	if !t.closed {
+		t.closed = true
+		t.f.Closes++
+		close(t.done)
+	}
+	return nil
+}
