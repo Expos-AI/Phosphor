@@ -175,6 +175,7 @@ func (a *App) DiagnosticsText() string {
 		fmt.Fprintf(&b, "[%-4s] %s: %s\n", strings.ToUpper(c.Status), c.Name, c.Detail)
 	}
 	b.WriteString("\n")
+	d.Panel.Device = usbID(d.Panel.Device) // the full id ends in the serial number
 	js, _ := json.MarshalIndent(struct {
 		Panel     panel.Status `json:"panel"`
 		Transport panel.Stats  `json:"transport"`

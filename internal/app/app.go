@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"sync"
@@ -46,8 +47,15 @@ type App struct {
 	Plat     Platform
 	cfg      *configStore
 
+	// saveMu serialises everything that changes the themes on disk together
+	// with the themes map, so two saves of one theme can't interleave and an
+	// older disk scan can't replace a newer theme. Taken before mu, never
+	// while holding it.
+	saveMu sync.Mutex
+
 	mu         sync.Mutex
 	themes     map[string]*render.Theme
+	broken     map[string]string // themes that crashed the renderer this run, with why
 	carIdx     int
 	carSince   time.Time
 	shownName  string
@@ -72,6 +80,10 @@ type App struct {
 	suspendAt  time.Time
 	previewAt  time.Time // when the UI last asked for the preview
 	previewBuf *image.RGBA
+
+	editMu   sync.Mutex // one editor preview at a time, with its own media error
+	editAt   time.Time  // when the editor last asked for its preview
+	editOpen bool       // editR may hold a video decoder
 
 	loopStats LoopStats
 	wakes     atomic.Uint64 // counts Wake calls: any change the loop must draw
@@ -140,6 +152,9 @@ func (a *App) Config() Config { return a.cfg.Get() }
 
 func (a *App) UpdateConfig(f func(*Config)) (Config, error) {
 	c, err := a.cfg.Update(f)
+	if err != nil {
+		logx.Warn("settings: %v", err)
+	}
 	a.applyLinkOptions(c)
 	a.Wake()
 	return c, err
@@ -196,17 +211,28 @@ func (a *App) installPresets() error {
 // RestorePresets rewrites every built-in theme to its original state (user
 // themes with other names are untouched).
 func (a *App) RestorePresets() error {
+	a.saveMu.Lock()
+	defer a.saveMu.Unlock()
 	for _, t := range render.Presets() {
 		t.Dir = filepath.Join(a.ThemesDir, t.Name)
 		if err := t.Save(); err != nil {
+			_ = a.reloadThemesLocked() // some were rewritten already
 			return err
 		}
 	}
 	logx.Info("built-in themes restored")
-	return a.reloadThemes()
+	return a.reloadThemesLocked()
 }
 
 func (a *App) reloadThemes() error {
+	a.saveMu.Lock()
+	defer a.saveMu.Unlock()
+	return a.reloadThemesLocked()
+}
+
+// reloadThemesLocked rereads the themes folder. The caller holds saveMu, so
+// no save can land between the scan and the swap.
+func (a *App) reloadThemesLocked() error {
 	entries, err := os.ReadDir(a.ThemesDir)
 	if err != nil {
 		return err
@@ -226,7 +252,9 @@ func (a *App) reloadThemes() error {
 	}
 	a.mu.Lock()
 	a.themes = m
+	a.broken = nil // give every theme another try
 	a.mu.Unlock()
+	a.Wake()
 	return nil
 }
 
@@ -265,6 +293,13 @@ func cleanName(n string) (string, error) {
 
 // SaveTheme stores t under name (creating it if new).
 func (a *App) SaveTheme(name string, t *render.Theme) error {
+	a.saveMu.Lock()
+	defer a.saveMu.Unlock()
+	return a.saveThemeLocked(name, t)
+}
+
+// saveThemeLocked is SaveTheme for callers that hold saveMu.
+func (a *App) saveThemeLocked(name string, t *render.Theme) error {
 	name, err := cleanName(name)
 	if err != nil {
 		return err
@@ -277,9 +312,18 @@ func (a *App) SaveTheme(name string, t *render.Theme) error {
 	}
 	a.mu.Lock()
 	a.themes[name] = t.Clone()
+	delete(a.broken, name) // edited: let it draw again
 	a.mu.Unlock()
 	a.Wake()
 	return nil
+}
+
+// newThemeDir reports whether the folder for a theme called name is not
+// there yet, so a failed create knows it may remove what it made.
+func (a *App) newThemeDir(name string) (dir string, fresh bool) {
+	dir = filepath.Join(a.ThemesDir, name)
+	_, err := os.Lstat(dir)
+	return dir, os.IsNotExist(err)
 }
 
 // CopyTheme duplicates from into a new theme called name (media included).
@@ -288,39 +332,80 @@ func (a *App) CopyTheme(from, name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	a.saveMu.Lock()
+	defer a.saveMu.Unlock()
 	if _, exists := a.Theme(name); exists {
 		return "", fmt.Errorf("a theme called %q already exists", name)
 	}
+	dir, fresh := a.newThemeDir(name)
 	var t *render.Theme
 	if src, ok := a.Theme(from); ok {
 		t = src
-		if err := copyDir(src.Dir, filepath.Join(a.ThemesDir, name)); err != nil {
-			return "", err
-		}
+		err = copyDir(src.Dir, dir)
 	} else {
 		t = &render.Theme{Width: 480, Height: 480}
 	}
-	return name, a.SaveTheme(name, t)
+	if err == nil {
+		err = a.saveThemeLocked(name, t)
+	}
+	if err != nil {
+		if fresh {
+			os.RemoveAll(dir) // don't leave half a theme behind
+		}
+		return "", err
+	}
+	return name, nil
 }
 
 func (a *App) DeleteTheme(name string) error {
-	t, ok := a.Theme(name)
-	if !ok {
-		return fmt.Errorf("no such theme")
+	next, err := a.deleteTheme(name)
+	if err != nil {
+		return err
 	}
-	if len(a.ThemeNames()) <= 1 {
-		return fmt.Errorf("can't delete the last theme")
+	if next != "" && a.Config().ActiveTheme == name {
+		// A failed save is logged by UpdateConfig; the loop falls back to
+		// another theme by itself meanwhile.
+		_, _ = a.UpdateConfig(func(c *Config) {
+			if c.ActiveTheme == name {
+				c.ActiveTheme = next
+			}
+		})
+	}
+	return nil
+}
+
+// deleteTheme removes the theme and returns a theme that is left. The "more
+// than one left" check and the delete happen under saveMu, so two deletes
+// at once can't remove the last two themes.
+func (a *App) deleteTheme(name string) (next string, err error) {
+	a.saveMu.Lock()
+	defer a.saveMu.Unlock()
+	a.mu.Lock()
+	t, ok := a.themes[name]
+	n := len(a.themes)
+	a.mu.Unlock()
+	if !ok {
+		return "", fmt.Errorf("no such theme")
+	}
+	if n <= 1 {
+		return "", fmt.Errorf("can't delete the last theme")
 	}
 	if err := os.RemoveAll(t.Dir); err != nil {
-		return err
+		// Part of the folder may be gone: show what is really left.
+		if rerr := a.reloadThemesLocked(); rerr != nil {
+			logx.Warn("themes: %v", rerr)
+		}
+		return "", err
 	}
 	a.mu.Lock()
 	delete(a.themes, name)
+	delete(a.broken, name)
 	a.mu.Unlock()
-	if a.Config().ActiveTheme == name {
-		_, _ = a.UpdateConfig(func(c *Config) { c.ActiveTheme = a.ThemeNames()[0] })
+	if names := a.ThemeNames(); len(names) > 0 {
+		next = names[0]
 	}
-	return nil
+	a.Wake()
+	return next, nil
 }
 
 func (a *App) RenameTheme(from, to string) error {
@@ -328,17 +413,7 @@ func (a *App) RenameTheme(from, to string) error {
 	if err != nil {
 		return err
 	}
-	t, ok := a.Theme(from)
-	if !ok {
-		return fmt.Errorf("no such theme")
-	}
-	if _, exists := a.Theme(to); exists {
-		return fmt.Errorf("a theme called %q already exists", to)
-	}
-	if err := os.Rename(t.Dir, filepath.Join(a.ThemesDir, to)); err != nil {
-		return err
-	}
-	if err := a.reloadThemes(); err != nil {
+	if err := a.renameThemeDir(from, to); err != nil {
 		return err
 	}
 	_, err = a.UpdateConfig(func(c *Config) {
@@ -354,6 +429,22 @@ func (a *App) RenameTheme(from, to string) error {
 	return err
 }
 
+func (a *App) renameThemeDir(from, to string) error {
+	a.saveMu.Lock()
+	defer a.saveMu.Unlock()
+	t, ok := a.Theme(from)
+	if !ok {
+		return fmt.Errorf("no such theme")
+	}
+	if _, exists := a.Theme(to); exists {
+		return fmt.Errorf("a theme called %q already exists", to)
+	}
+	if err := os.Rename(t.Dir, filepath.Join(a.ThemesDir, to)); err != nil {
+		return err
+	}
+	return a.reloadThemesLocked()
+}
+
 // currentTheme picks the theme to show now (active, or the carousel's turn).
 func (a *App) currentTheme(cfg Config) *render.Theme {
 	a.mu.Lock()
@@ -362,7 +453,7 @@ func (a *App) currentTheme(cfg Config) *render.Theme {
 	if cfg.Carousel {
 		var list []string
 		for _, n := range cfg.CarouselThemes {
-			if _, ok := a.themes[n]; ok {
+			if _, ok := a.themes[n]; ok && a.broken[n] == "" {
 				list = append(list, n)
 			}
 		}
@@ -374,19 +465,26 @@ func (a *App) currentTheme(cfg Config) *render.Theme {
 			name = list[a.carIdx%len(list)]
 		}
 	}
-	t, ok := a.themes[name]
-	if !ok {
-		for _, n := range []string{"Dual Rings"} {
-			if t, ok = a.themes[n]; ok {
-				break
+	// A theme that crashed the renderer is skipped for the rest of the run.
+	usable := func(n string) *render.Theme {
+		if a.broken[n] != "" {
+			return nil
+		}
+		return a.themes[n]
+	}
+	t := usable(name)
+	if t == nil {
+		t = usable("Dual Rings")
+	}
+	if t == nil {
+		// The first by name, so the pick doesn't change from frame to frame.
+		best := ""
+		for n := range a.themes {
+			if a.broken[n] == "" && (best == "" || n < best) {
+				best = n
 			}
 		}
-		if !ok {
-			for _, x := range a.themes {
-				t = x
-				break
-			}
-		}
+		t = usable(best)
 	}
 	if t == nil {
 		t = &render.Theme{Name: "(empty)", Width: 480, Height: 480}
@@ -394,6 +492,52 @@ func (a *App) currentTheme(cfg Config) *render.Theme {
 	}
 	a.shownName = t.Name
 	return t
+}
+
+// drawFrame draws t for the panel. A theme that makes the renderer panic
+// must not take the app down (it would again on every start): it is logged
+// once, marked broken for this run, and false is returned.
+func (a *App) drawFrame(dst *image.RGBA, t *render.Theme, rc render.Context) (ok bool) {
+	defer func() {
+		if v := recover(); v != nil {
+			a.markBroken(t.Name, fmt.Sprint(v), debug.Stack())
+			ok = false
+		}
+	}()
+	a.Renderer.RenderTo(dst, t, rc)
+	return true
+}
+
+func (a *App) markBroken(name, why string, stack []byte) {
+	if why == "" {
+		why = "panic"
+	}
+	a.mu.Lock()
+	first := a.broken[name] == ""
+	if a.broken == nil {
+		a.broken = map[string]string{}
+	}
+	a.broken[name] = why
+	a.mu.Unlock()
+	if first {
+		logx.Error("theme %q crashed the renderer and is skipped until it is edited or Phosphor restarts: %s\n%s", name, why, stack)
+	}
+}
+
+// ThemeError tells the user about themes that were skipped because drawing
+// them crashed ("" when none).
+func (a *App) ThemeError() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(a.broken) == 0 {
+		return ""
+	}
+	names := make([]string, 0, len(a.broken))
+	for n := range a.broken {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return fmt.Sprintf("Theme %q could not be drawn (%s) and is skipped. Edit or delete it; the log has the details.", strings.Join(names, `", "`), a.broken[names[0]])
 }
 
 // ShownTheme is the name currently on the panel (differs from the active
@@ -459,12 +603,46 @@ func (a *App) RenderEdit(t *render.Theme) (*image.RGBA, string) {
 	// line up; the shape adaptation shows on the live preview.
 	c := a.renderCtx(cfg)
 	c.Raw = true
+	// One at a time, so the media error returned is this theme's and not
+	// another request's.
+	a.editMu.Lock()
+	defer a.editMu.Unlock()
+	a.mu.Lock()
+	a.editAt, a.editOpen = time.Now(), true
+	a.mu.Unlock()
 	img := a.editR.Render(t, t.Width, t.Height, c)
 	return img, a.editR.MediaError()
 }
 
 // StopEditPreview releases the editor renderer's video decoder.
-func (a *App) StopEditPreview() { a.editR.Close() }
+func (a *App) StopEditPreview() {
+	a.editMu.Lock()
+	defer a.editMu.Unlock()
+	a.mu.Lock()
+	a.editOpen = false
+	a.mu.Unlock()
+	a.editR.Close()
+}
+
+// editIdle is how long after the editor's last preview request its video
+// decoder (an ffmpeg process) is stopped.
+const editIdle = 15 * time.Second
+
+// stopIdleEditPreview stops the editor's decoder once the editor has gone
+// quiet (tab closed or left), or right away with now = true.
+func (a *App) stopIdleEditPreview(now bool) {
+	a.mu.Lock()
+	due := a.editOpen && (now || time.Since(a.editAt) > editIdle)
+	a.mu.Unlock()
+	if !due || !a.editMu.TryLock() { // locked: a preview is being drawn right now
+		return
+	}
+	a.mu.Lock()
+	a.editOpen = false
+	a.mu.Unlock()
+	a.editR.Close()
+	a.editMu.Unlock()
+}
 
 // Boxes measures a theme's widgets for the editor.
 func (a *App) Boxes(t *render.Theme) []render.Box {
@@ -712,6 +890,7 @@ func (a *App) Run(ctx context.Context) {
 		case <-a.wake:
 		}
 		start := time.Now()
+		a.stopIdleEditPreview(false)
 		cfg := a.Config()
 		prof, gen, connected := a.Link.Profile()
 		if !connected {
@@ -736,6 +915,7 @@ func (a *App) Run(ctx context.Context) {
 				a.Renderer.Close() // stop video decoding while nobody can see it
 				blanked = true
 			}
+			a.stopIdleEditPreview(true) // the editor can't be seen either
 			if connected && blankGen != gen {
 				fb.canvas = ensure(fb.canvas, w, h)
 				clear(fb.canvas.Pix)
@@ -780,7 +960,12 @@ func (a *App) Run(ctx context.Context) {
 		rc := a.renderCtx(cfg)
 		rc.Round = prof.Round
 		fb.canvas = ensure(fb.canvas, w, h)
-		a.Renderer.RenderTo(fb.canvas, t, rc)
+		if !a.drawFrame(fb.canvas, t, rc) {
+			// Marked broken: the next pass picks another theme.
+			lastKey = frameKey{}
+			timer.Reset(100 * time.Millisecond)
+			continue
+		}
 		img := fb.canvas
 		moving := a.Renderer.Busy()
 

@@ -11,6 +11,9 @@ const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const enc = encodeURIComponent;
+// Table lookup with a key that came from the server or a theme file: own
+// entries only, so a kind called "constructor" finds nothing.
+const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k) ? o[k] : undefined;
 
 async function api(path, opts = {}) {
   const headers = { 'X-Token': TOKEN, 'X-Screen': SCREEN, ...(opts.headers || {}) };
@@ -98,9 +101,9 @@ function renderScreens() {
   screensKey = key;
   box.innerHTML = '<h3>Screens</h3>' + ds.map(d => `
     <div class="screen ${d.id === SCREEN ? 'active' : ''}">
-      <button class="pick" data-id="${esc(d.id)}" title="${esc(d.name)}${d.size ? ' · ' + esc(d.size) : ''} · ${esc(STATE_TEXT[d.state] || d.state)}">
+      <button class="pick" data-id="${esc(d.id)}" title="${esc(d.name)}${d.size ? ' · ' + esc(d.size) : ''} · ${esc(own(STATE_TEXT, d.state) || d.state)}">
         <span class="dot ${d.state === 'streaming' ? 'ok' : d.state === 'recovering' ? 'bad' : 'warn'}"></span>
-        <span class="name">${esc(d.name)}<small>${esc(d.size || STATE_TEXT[d.state] || d.state)}</small></span>
+        <span class="name">${esc(d.name)}<small>${esc(d.size || own(STATE_TEXT, d.state) || d.state)}</small></span>
       </button>
       ${d.id === 'main' ? '' : `<button class="rm" data-rm="${esc(d.id)}" data-name="${esc(d.name)}" title="Stop driving this screen (its settings and themes are kept)">×</button>`}
     </div>`).join('') + cs.map(c => `
@@ -152,11 +155,11 @@ function renderStatus() {
   $('#ver').textContent = 'v' + S.version;
   const dot = $('#sideStatus .dot');
   dot.className = 'dot ' + (p.state === 'streaming' ? 'ok' : p.state === 'recovering' ? 'bad' : 'warn');
-  $('#sideStatus .txt').textContent = STATE_TEXT[p.state] || p.state;
-  let line = STATE_TEXT[p.state] || p.state;
-  if (p.state === 'streaming') line += ` · ${p.fps.toFixed(1)} fps · ${p.kbps.toFixed(0)} KB/s · up ${p.uptime}`;
+  $('#sideStatus .txt').textContent = own(STATE_TEXT, p.state) || p.state;
+  let line = esc(own(STATE_TEXT, p.state) || p.state);
+  if (p.state === 'streaming') line += ` · ${(+p.fps).toFixed(1)} fps · ${(+p.kbps).toFixed(0)} KB/s · up ${esc(p.uptime)}`;
   if (p.profileText) line += `<br>${esc(p.profileText)}`;
-  if (p.recoveries) line += `<br>Auto-recovered ${p.recoveries}× · last: ${esc(p.lastError)}`;
+  if (p.recoveries) line += `<br>Auto-recovered ${esc(p.recoveries)}× · last: ${esc(p.lastError)}`;
   if (S.shown && S.config.carousel) line += `<br>Showing: ${esc(S.shown)}`;
   $('#statline').innerHTML = line;
   $('#btnPause').textContent = p.state === 'paused' ? 'Resume' : 'Pause';
@@ -192,7 +195,7 @@ function renderBanners() {
   if (S.conflicts && S.conflicts.length)
     b.push(['bad', `${S.conflicts.join(', ')} is running and has the screen. Close it so Phosphor can use it.`, 'Close it', 'closeConflicts']);
   if (S.panel.state === 'searching' && (Date.now() - new Date(S.panel.since)) > 30000)
-    b.push(['warn', NOT_FOUND[brand()] || NOT_FOUND.Thermalright]);
+    b.push(['warn', own(NOT_FOUND, brand()) || NOT_FOUND.Thermalright]);
   const lhm = S.providers['LibreHardwareMonitor'];
   if (lhm && lhm !== 'ok' && !lhm.startsWith('starting'))
     b.push(['warn', S.setup && S.setup.running ? 'Setting up sensors: ' + S.setup.step
@@ -201,9 +204,10 @@ function renderBanners() {
       S.setup && S.setup.running ? 'Details' : lhm.startsWith('stopped') ? 'Repair' : 'Set up automatically',
       S.setup && S.setup.running ? 'goSettings' : 'runSetup']);
   if (S.mediaError) b.push(['warn', 'Background: ' + S.mediaError]);
+  if (S.themeError) b.push(['bad', S.themeError]);
   if (!S.admin) b.push(['info', 'Not running as admin. USB auto-repair and CPU temps need admin rights.']);
   $('#banners').innerHTML = b.map(([k, msg, btn, act]) =>
-    `<div class="banner ${k}"><span>${esc(msg)}</span>${btn ? `<button class="btn small" data-act="${act}">${btn}</button>` : ''}</div>`).join('');
+    `<div class="banner ${esc(k)}"><span>${esc(msg)}</span>${btn ? `<button class="btn small" data-act="${esc(act)}">${esc(btn)}</button>` : ''}</div>`).join('');
 }
 $('#banners').addEventListener('click', async e => {
   const act = e.target.dataset.act;
@@ -283,7 +287,7 @@ function renderGallery() {
       <div>${esc(n.includes(' - ') ? n.split(' - ').slice(1).join(' - ') : n)}</div></div>`).join('')).join('');
 }
 const SHOWCASE = ['Hyperdrive', 'Reactor Core'];
-function rankFam(f, wide) { if (f === 'Wide') return wide ? -1 : 10; return ({ Showcase: 0, Matrix: 1, 'Cyber Red': 2, Spectrum: 3, Vaporwave: 4, Classic: 9 })[f] ?? 5; }
+function rankFam(f, wide) { if (f === 'Wide') return wide ? -1 : 10; return own({ Showcase: 0, Matrix: 1, 'Cyber Red': 2, Spectrum: 3, Vaporwave: 4, Classic: 9 }, f) ?? 5; }
 // Hovering a theme plays it live in its card.
 let hoverTimer = null;
 $('#gallery').addEventListener('mouseover', e => {
@@ -337,13 +341,13 @@ async function refreshSensors() {
     for (const r of readings) {
       if (f && !(r.label + ' ' + r.key).toLowerCase().includes(f)) continue;
       if (r.group !== g) { g = r.group; rows += `<tr class="grp"><td colspan="3">${esc(g)}</td></tr>`; }
-      rows += `<tr><td>${esc(r.label)}</td><td class="num">${fmt(r.value)} ${esc(r.unit)}</td><td><code title="Click to copy">${esc(r.key)}</code></td></tr>`;
+      rows += `<tr><td>${esc(r.label)}</td><td class="num">${esc(fmt(r.value))} ${esc(r.unit)}</td><td><code title="Click to copy">${esc(r.key)}</code></td></tr>`;
     }
     $('#sensorRows').innerHTML = rows || '<tr><td colspan="3" class="muted">No readings yet.</td></tr>';
   } catch (e) { /* ignore */ }
   setTimeout(refreshSensors, 1000);
 }
-const fmt = v => Math.abs(v) >= 100 ? v.toFixed(0) : v.toFixed(1);
+const fmt = v => { v = +v; return Math.abs(v) >= 100 ? v.toFixed(0) : v.toFixed(1); };
 $('#sensorRows').addEventListener('click', e => { if (e.target.tagName === 'CODE') { navigator.clipboard?.writeText(e.target.textContent); toast('Copied ' + e.target.textContent); } });
 
 // ---------- log tab ----------
@@ -352,7 +356,7 @@ async function refreshLog() {
   try {
     const d = await api('logs');
     const el = $('#log'); const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
-    el.innerHTML = d.entries.map(e => `<div class="${e.level}">${new Date(e.time).toLocaleTimeString()}  ${e.level.padEnd(5)} ${esc(e.msg)}</div>`).join('');
+    el.innerHTML = d.entries.map(e => `<div class="${esc(e.level)}">${esc(new Date(e.time).toLocaleTimeString())}  ${esc(String(e.level).padEnd(5))} ${esc(e.msg)}</div>`).join('');
     if (atBottom) el.scrollTop = el.scrollHeight;
   } catch (e) { }
   setTimeout(refreshLog, 2000);
@@ -365,7 +369,7 @@ async function refreshDiag() {
   try {
     const d = await api('diagnostics');
     $('#diagChecks').innerHTML = d.checks.map(c =>
-      `<div class="diag-row"><span class="dot ${c.status === 'ok' ? 'ok' : c.status === 'info' ? '' : c.status}"></span><b>${esc(c.name)}</b><span class="muted">${esc(c.detail)}</span></div>`).join('');
+      `<div class="diag-row"><span class="dot ${c.status === 'ok' ? 'ok' : c.status === 'info' ? '' : esc(c.status)}"></span><b>${esc(c.name)}</b><span class="muted">${esc(c.detail)}</span></div>`).join('');
     const t = d.transport, l = d.loop, p = d.process;
     const n = (v, digits = 1) => (v ?? 0).toFixed(digits);
     const rows = [
@@ -397,7 +401,7 @@ function fillSettings() {
     if (el.type === 'checkbox') el.checked = !!c[k]; else el.value = c[k] ?? '';
   }
   $('#s_autostart').checked = S.autostart;
-  $('#s_brand').innerHTML = S.brands.map(b => `<option ${b === (c.brand || 'Thermalright') ? 'selected' : ''}>${b}</option>`).join('');
+  $('#s_brand').innerHTML = S.brands.map(b => `<option ${b === (c.brand || 'Thermalright') ? 'selected' : ''}>${esc(b)}</option>`).join('');
   fillScreens(c.brand || 'Thermalright', c.screen);
   $('#qVal').textContent = c.quality; $('#nbVal').textContent = c.nightBrightness + '%';
   $('#s_carouselThemes').innerHTML = S.themes.map(n => `<label class="check"><input type="checkbox" value="${esc(n)}" ${c.carouselThemes?.includes(n) ? 'checked' : ''}> ${esc(n)}</label>`).join('');
@@ -407,7 +411,7 @@ function fillSettings() {
 }
 function fillScreens(b, cur) {
   $('#s_screen').innerHTML = `<option value="">Detect it when connected</option>` + S.screens.filter(x => x.brand === b)
-    .map(x => `<option value="${x.id}" ${x.id === cur ? 'selected' : ''}>${esc(x.label)}${x.examples ? ' · ' + esc(x.examples) : ''}</option>`).join('');
+    .map(x => `<option value="${esc(x.id)}" ${x.id === cur ? 'selected' : ''}>${esc(x.label)}${x.examples ? ' · ' + esc(x.examples) : ''}</option>`).join('');
 }
 $('#s_brand').onchange = e => fillScreens(e.target.value, '');
 $('#s_quality').oninput = e => $('#qVal').textContent = e.target.value;
@@ -491,7 +495,7 @@ function drawBoxes(force = false) {
   boxesKey = key;
   $('#edBoxes').innerHTML = boxes.map(b => {
     const w = T.widgets.find(x => x.id === b.id); if (!w || w.hidden) return '';
-    return `<div class="box ${b.id === sel ? 'sel' : ''}" data-id="${esc(b.id)}" style="left:${b.x * k}px;top:${b.y * k}px;width:${b.w * k}px;height:${b.h * k}px"></div>`;
+    return `<div class="box ${b.id === sel ? 'sel' : ''}" data-id="${esc(b.id)}" style="left:${+b.x * k}px;top:${+b.y * k}px;width:${+b.w * k}px;height:${+b.h * k}px"></div>`;
   }).join('');
 }
 window.addEventListener('resize', () => T && drawBoxes());
@@ -557,7 +561,7 @@ function renderLayers() {
   // Top of the list = drawn last (on top), like an image editor.
   $('#layers').innerHTML = [...T.widgets].reverse().map(w => `
     <div class="layer ${w.id === sel ? 'sel' : ''} ${w.hidden ? 'hidden' : ''}" data-id="${esc(w.id)}">
-      <span class="kind">${KIND_LABEL[w.kind] || w.kind}</span><span class="nm">${esc(w.name || w.text || w.sensor || w.kind)}</span>
+      <span class="kind">${esc(own(KIND_LABEL, w.kind) || w.kind)}</span><span class="nm">${esc(w.name || w.text || w.sensor || w.kind)}</span>
       <span class="ic" data-a="up" title="Bring forward">▲</span><span class="ic" data-a="down" title="Send backward">▼</span>
       <span class="ic" data-a="hide" title="Show / hide">${w.hidden ? '◌' : '●'}</span><span class="ic" data-a="dup" title="Duplicate">⧉</span><span class="ic" data-a="del" title="Delete">✕</span>
     </div>`).join('');
@@ -583,7 +587,7 @@ document.addEventListener('click', () => $('#addMenu').classList.remove('open'))
 $('#addMenu').addEventListener('click', e => {
   const kind = e.target.dataset.kind; if (!kind) return;
   const cx = (T.width || 480) / 2, cy = (T.height || 480) / 2;
-  const base = { id: newId(), kind, name: KIND_LABEL[kind], x: cx, y: cy, color: '#ffffff', size: 32, align: 'center' };
+  const base = { id: newId(), kind, name: own(KIND_LABEL, kind), x: cx, y: cy, color: '#ffffff', size: 32, align: 'center' };
   const d = {
     sensor: { sensor: 'cpu.temp', showUnit: true, size: 40 },
     ring: { sensor: 'cpu.temp', w: 200, thickness: 16, min: 20, max: 100, startAngle: -135, sweep: 270, color: '#5cc8ff', color2: '#ffffff22', color3: '#ff5d6c', warn: 85 },
@@ -684,16 +688,16 @@ function fieldHTML(f, obj) {
     case 'section': return `<div class="sect">${f.label}</div>`;
     case 'gradient': {
       const txt = Array.isArray(v) ? v.join(', ') : '';
-      const preset = Array.isArray(v) && v.length === 1 && GRADS[v[0]] ? v[0] : (Object.keys(GRADS).find(k => GRADS[k].join(',') === (v || []).join(',')) || '');
-      input = `<div class="colorf"><select data-grad-preset="${f.key}"><option value="">${txt ? 'Custom' : 'None (use color)'}</option>${Object.keys(GRADS).map(k => `<option ${k === preset ? 'selected' : ''}>${k}</option>`).join('')}</select></div>
+      const preset = Array.isArray(v) && v.length === 1 && own(GRADS, v[0]) ? v[0] : (Object.keys(GRADS).find(k => GRADS[k].join(',') === (v || []).join(',')) || '');
+      input = `<div class="colorf"><select data-grad-preset="${f.key}"><option value="">${txt ? 'Custom' : 'None (use color)'}</option>${Object.keys(GRADS).map(k => `<option ${k === preset ? 'selected' : ''}>${esc(k)}</option>`).join('')}</select></div>
         <input type="text" data-k="${f.key}" data-t="list" value="${esc(txt)}" placeholder="#ff0040, #00d0ff, …" style="margin-top:4px">`;
       break;
     }
-    case 'number': input = `<input type="number" id="${id}" data-k="${f.key}" data-t="number" step="${f.step || 1}" value="${v ?? 0}">`; break;
+    case 'number': input = `<input type="number" id="${id}" data-k="${f.key}" data-t="number" step="${f.step || 1}" value="${esc(v ?? 0)}">`; break;
     case 'check': return `<label class="check"${wide}><input type="checkbox" data-k="${f.key}" data-t="check" ${v ? 'checked' : ''}> ${f.label}</label>`;
     case 'select': input = `<select data-k="${f.key}">${f.opts.map(o => { const [val, lab] = Array.isArray(o) ? o : [o, o]; return `<option value="${val}" ${val === v ? 'selected' : ''}>${lab}</option>`; }).join('')}</select>`; break;
     case 'color': {
-      const hex = /^#[0-9a-f]{6}/i.test(v || '') ? v.slice(0, 7) : '#ffffff';
+      const hex = typeof v === 'string' && /^#[0-9a-f]{6}/i.test(v) ? v.slice(0, 7) : '#ffffff';
       input = `<div class="colorf"><input type="color" data-pick="${f.key}" value="${hex}"><input type="text" data-k="${f.key}" value="${esc(v || '')}" placeholder="#rrggbb[aa]"></div>`; break;
     }
     case 'sensor': input = `<select data-k="${f.key}">${sensorOptions(v)}</select>`; break;
@@ -711,8 +715,8 @@ function renderProps() {
   if (sel === 'bg') { target = T.background = T.background || { kind: 'color' }; form = BG_FORM.filter(f => !f.show || f.show(target)); title = 'Background'; }
   else {
     target = T.widgets.find(w => w.id === sel); if (!target) { sel = 'bg'; return renderProps(); }
-    title = (KIND_LABEL[target.kind] || target.kind) + ' properties';
-    form = [F('Name', 'name', 'text', { wide: true }), F('X', 'x', 'number'), F('Y', 'y', 'number'), ...(FORMS[target.kind] || []), F('Opacity', 'opacity', 'number', { step: 0.05, hint: '0 = solid' })];
+    title = (own(KIND_LABEL, target.kind) || target.kind) + ' properties';
+    form = [F('Name', 'name', 'text', { wide: true }), F('X', 'x', 'number'), F('Y', 'y', 'number'), ...(own(FORMS, target.kind) || []), F('Opacity', 'opacity', 'number', { step: 0.05, hint: '0 = solid' })];
   }
   $('#propsTitle').textContent = title;
   $('#props').innerHTML = `<div class="pgrid">${form.map(f => fieldHTML(f, target)).join('')}</div>` +
@@ -723,7 +727,7 @@ function renderProps() {
     if (el.dataset.upload && e.type === 'change') return upload(el, target);
     if (el.dataset.gradPreset !== undefined) {
       if (e.type !== 'change') return;
-      const v = el.value ? [...GRADS[el.value]] : [];
+      const v = el.value ? [...(own(GRADS, el.value) || [])] : [];
       setK(target, el.dataset.gradPreset, v.length ? v : undefined);
       renderProps(); return changed();
     }
@@ -774,11 +778,11 @@ function obBrands() {
   $('#obSub').textContent = 'Phosphor sets itself up for your screen. You can change this later in Settings.';
   $('#obBack').hidden = true;
   $('#obBody').innerHTML = `<div class="ob-brands">${S.brands.map(b =>
-    `<button class="ob-brand" data-brand="${b}"><b>${b}</b><span>${esc(BRAND_INFO[b] || '')}</span></button>`).join('')}</div>`;
+    `<button class="ob-brand" data-brand="${esc(b)}"><b>${esc(b)}</b><span>${esc(own(BRAND_INFO, b) || '')}</span></button>`).join('')}</div>`;
 }
 function shapeIcon(x) {
   const k = 34 / Math.max(x.width, x.height);
-  return `<span class="shape"><i class="${x.round ? 'round' : ''}" style="width:${Math.max(6, x.width * k)}px;height:${Math.max(6, x.height * k)}px"></i></span>`;
+  return `<span class="shape"><i class="${x.round ? 'round' : ''}" style="width:${Math.max(6, x.width * k) || 6}px;height:${Math.max(6, x.height * k) || 6}px"></i></span>`;
 }
 function obScreens(b) {
   $('#obTitle').textContent = `Which ${b} screen?`;
@@ -787,7 +791,7 @@ function obScreens(b) {
   const list = S.screens.filter(x => x.brand === b);
   $('#obBody').innerHTML = `<div class="ob-screens">
     <button class="ob-screen" data-screen=""><span class="shape">?</span><span><b>Detect it when connected</b><small>Recommended if you're not sure</small></span></button>
-    ${list.map(x => `<button class="ob-screen" data-screen="${x.id}">${shapeIcon(x)}<span><b>${esc(x.label)}</b><small>${esc(x.examples || '')}</small></span></button>`).join('')}
+    ${list.map(x => `<button class="ob-screen" data-screen="${esc(x.id)}">${shapeIcon(x)}<span><b>${esc(x.label)}</b><small>${esc(x.examples || '')}</small></span></button>`).join('')}
   </div>`;
   $("#obBody").dataset.obPick = b;
 }

@@ -2,9 +2,15 @@ package app
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
+
+	"github.com/Expos-AI/phosphor/internal/logx"
 )
 
 // Config is everything the user can set. Saved as config.json.
@@ -108,15 +114,55 @@ func clamp(v, lo, hi, def int) int {
 }
 
 type configStore struct {
-	mu   sync.Mutex
+	mu   sync.Mutex // guards cfg and unread; held only for a copy or a swap
+	wmu  sync.Mutex // one Update at a time (it writes the file)
 	path string
 	cfg  Config
+	// unread: config.json is there but could not be read at start. Update
+	// must not replace it with defaults until a read has worked.
+	unread bool
+}
+
+// readConfigFile reads config.json, retrying a few times when something
+// (antivirus, a backup tool) holds the file for a moment.
+func readConfigFile(path string, tries int) ([]byte, error) {
+	var b []byte
+	var err error
+	for i := 0; i < tries; i++ {
+		if i > 0 {
+			time.Sleep(100 * time.Millisecond)
+		}
+		if b, err = os.ReadFile(path); err == nil || errors.Is(err, fs.ErrNotExist) {
+			break
+		}
+	}
+	return b, err
+}
+
+// decodeConfig fills c from the bytes of config.json. A file that isn't
+// valid JSON is kept as config.json.bad (so the settings can be rescued) and
+// the fields that could not be read stay at what c had.
+func decodeConfig(path string, b []byte, c *Config) {
+	if err := json.Unmarshal(b, c); err != nil {
+		bad := path + ".bad"
+		logx.Warn("config.json is damaged (%v): using defaults for what could not be read; the damaged file is kept as %s", err, bad)
+		if werr := os.WriteFile(bad, b, 0o644); werr != nil {
+			logx.Warn("could not keep the damaged config.json: %v", werr)
+		}
+	}
+	c.sanitize()
 }
 
 func loadConfig(path string) *configStore {
 	s := &configStore{path: path, cfg: defaultConfig()}
-	if b, err := os.ReadFile(path); err == nil {
-		_ = json.Unmarshal(b, &s.cfg)
+	b, err := readConfigFile(path, 5)
+	switch {
+	case err == nil:
+		decodeConfig(path, b, &s.cfg)
+	case errors.Is(err, fs.ErrNotExist): // first run
+	default:
+		logx.Warn("config.json can't be read (%v): running with default settings; the file is left alone", err)
+		s.unread = true
 	}
 	s.cfg.sanitize()
 	return s
@@ -125,27 +171,84 @@ func loadConfig(path string) *configStore {
 func (s *configStore) Get() Config {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	c := s.cfg
-	c.CarouselThemes = append([]string(nil), s.cfg.CarouselThemes...)
-	c.ExtraScreens = append([]string(nil), s.cfg.ExtraScreens...)
+	return s.cfg.clone()
+}
+
+// clone copies c with its own slices.
+func (c Config) clone() Config {
+	c.CarouselThemes = append([]string(nil), c.CarouselThemes...)
+	c.ExtraScreens = append([]string(nil), c.ExtraScreens...)
 	return c
 }
 
+// Update changes the settings and saves them. The new settings take effect
+// only once they are on disk: if the save fails, the old ones stay, so the
+// UI and the file agree. The file is written outside mu, which the render
+// loop takes every frame.
 func (s *configStore) Update(f func(*Config)) (Config, error) {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	f(&s.cfg)
-	s.cfg.sanitize()
-	b, err := json.MarshalIndent(s.cfg, "", "  ")
+	unread := s.unread
+	s.mu.Unlock()
+	if unread {
+		b, err := readConfigFile(s.path, 1)
+		switch {
+		case err == nil:
+			c := defaultConfig()
+			decodeConfig(s.path, b, &c)
+			s.mu.Lock()
+			s.cfg, s.unread = c, false
+			s.mu.Unlock()
+		case errors.Is(err, fs.ErrNotExist):
+			s.mu.Lock()
+			s.unread = false
+			s.mu.Unlock()
+		default:
+			return s.Get(), fmt.Errorf("settings not saved: config.json still can't be read: %w", err)
+		}
+	}
+	next := s.Get()
+	f(&next)
+	next.sanitize()
+	next = next.clone() // f may have put in slices it keeps using
+	b, err := json.MarshalIndent(next, "", "  ")
 	if err != nil {
-		return s.cfg, err
+		return s.Get(), err
 	}
-	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
-		return s.cfg, err
+	if err := writeFileSynced(s.path, b); err != nil {
+		return s.Get(), fmt.Errorf("settings not saved: %w", err)
 	}
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o644); err != nil {
-		return s.cfg, err
+	s.mu.Lock()
+	s.cfg = next
+	s.mu.Unlock()
+	return next.clone(), nil
+}
+
+// writeFileSynced replaces path with b: a temp file next to it, flushed to
+// disk, then renamed over it, so a crash or power cut leaves the old file or
+// the new one, never half of one.
+func writeFileSynced(path string, b []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
 	}
-	return s.cfg, os.Rename(tmp, s.path)
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(b)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp, path)
+	}
+	if err != nil {
+		os.Remove(tmp)
+	}
+	return err
 }

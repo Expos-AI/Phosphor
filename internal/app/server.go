@@ -13,11 +13,13 @@ import (
 	"image/jpeg"
 	"io"
 	"io/fs"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -65,13 +67,69 @@ func NewServer(a *App, port int) (*Server, error) {
 }
 
 func (s *Server) Serve() error {
+	// No ReadTimeout/WriteTimeout: they would cut off large theme imports,
+	// media uploads and exports, and the USB repair call, which runs long.
+	srv := &http.Server{Handler: s.handler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: time.Minute,
+		ErrorLog: log.New(httpLog{}, "", 0)}
+	return srv.Serve(s.ln)
+}
+
+// handler is everything the server answers: the page and the API, behind
+// the Host check, the panic guard and the security headers.
+func (s *Server) handler() http.Handler {
 	mux := http.NewServeMux()
 	sub, _ := fs.Sub(webFS, "web")
 	static := http.FileServer(http.FS(sub))
 	mux.Handle("/", noCache(static))
 	mux.HandleFunc("/api/", s.api)
-	srv := &http.Server{Handler: s.hostCheck(mux), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: time.Minute}
-	return srv.Serve(s.ln)
+	return secHeaders(recoverPanics(s.hostCheck(mux)))
+}
+
+// httpLog sends net/http's own messages to the log file: a GUI program has
+// no stderr for them to land on.
+type httpLog struct{}
+
+func (httpLog) Write(p []byte) (int, error) {
+	logx.Warn("http: %s", strings.TrimSpace(string(p)))
+	return len(p), nil
+}
+
+// csp lets the page load only its own files. Styles also allow inline
+// because app.js builds elements with style="" attributes; scripts don't.
+const csp = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; " +
+	"connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+
+// secHeaders puts the security headers on every response, errors included.
+func secHeaders(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hd := w.Header()
+		hd.Set("X-Content-Type-Options", "nosniff")
+		hd.Set("X-Frame-Options", "DENY")
+		hd.Set("Referrer-Policy", "no-referrer")
+		hd.Set("Content-Security-Policy", csp)
+		h.ServeHTTP(w, r)
+	})
+}
+
+// recoverPanics turns a panic in a handler into a logged 500, so a bug hit
+// from the UI (a theme the renderer chokes on, say) costs one request and
+// leaves a trace instead of vanishing.
+func recoverPanics(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			v := recover()
+			if v == nil {
+				return
+			}
+			if v == http.ErrAbortHandler {
+				panic(v) // net/http's own "drop this connection"
+			}
+			// The path only: the query carries the token.
+			logx.Error("http %s %q: panic: %v\n%s", r.Method, r.URL.Path, v, debug.Stack())
+			httpErr(w, http.StatusInternalServerError, fmt.Errorf("internal error (see the log)"))
+		}()
+		h.ServeHTTP(w, r)
+	})
 }
 
 // hostCheck refuses requests whose Host header isn't this server's own
@@ -94,7 +152,6 @@ func (s *Server) hostCheck(h http.Handler) http.Handler {
 func noCache(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("X-Content-Type-Options", "nosniff")
 		h.ServeHTTP(w, r)
 	})
 }
@@ -113,10 +170,33 @@ func writeJSON(w http.ResponseWriter, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+// httpErr answers with the error as JSON. The text ends up in a toast, so
+// the user name and profile path are taken out of it.
 func httpErr(w http.ResponseWriter, code int, err error) {
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(code)
-	_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": logx.Sanitize(err.Error())})
+}
+
+// ownOrigin reports whether an Origin header names this server itself.
+func (s *Server) ownOrigin(o string) bool {
+	_, port, err := net.SplitHostPort(s.ln.Addr().String())
+	return err == nil && (o == "http://127.0.0.1:"+port || o == "http://localhost:"+port)
+}
+
+// postOnly are the endpoints that change something: a link, an image tag or
+// a prefetch (all GETs) must not be able to trigger them.
+var postOnly = map[string]bool{
+	"displays/add": true, "displays/remove": true, "panel/splash": true, "panel/reconnect": true,
+	"panel/pause": true, "panel/restart": true, "sensors/setup": true, "themes-restore": true,
+	"conflicts/close": true, "autostart": true, "crash/dismiss": true, "report": true, "open": true,
+	"themes/import": true,
+}
+
+func badMethod(w http.ResponseWriter, want string) {
+	w.Header().Set("Allow", want)
+	httpErr(w, http.StatusMethodNotAllowed, fmt.Errorf("this needs %s", want))
 }
 
 func writeJPEG(w http.ResponseWriter, img image.Image) {
@@ -132,20 +212,26 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, http.StatusForbidden, fmt.Errorf("bad token"))
 		return
 	}
-	// Reject cross-site form posts even with a leaked token.
-	if r.Method != http.MethodGet {
-		if o := r.Header.Get("Origin"); o != "" && !strings.HasPrefix(o, "http://127.0.0.1:") {
+	// Reject cross-site posts even with a leaked token: only this server's
+	// own page may send them. Requests without an Origin (a second Phosphor
+	// launch, scripts) are fine.
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		if o := r.Header.Get("Origin"); o != "" && !s.ownOrigin(o) {
 			httpErr(w, http.StatusForbidden, fmt.Errorf("bad origin"))
 			return
 		}
 	}
 	path := strings.TrimPrefix(r.URL.Path, "/api/")
 	parts := strings.Split(path, "/")
+	if postOnly[path] && r.Method != http.MethodPost {
+		badMethod(w, http.MethodPost)
+		return
+	}
 	a, id := s.pick(r)
 	switch {
 	case path == "state":
 		s.state(w, a, id)
-	case (path == "displays/add" || path == "displays/remove") && r.Method == http.MethodPost:
+	case path == "displays/add" || path == "displays/remove":
 		if s.Screens == nil {
 			httpErr(w, 400, fmt.Errorf("this build drives one screen"))
 			return
@@ -153,10 +239,10 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 		target := r.URL.Query().Get("id")
 		var err error
 		if path == "displays/add" {
-			logx.Info("user: add screen %s", target)
+			logx.Info("user: add screen %q", target)
 			err = s.Screens.Add(target)
 		} else {
-			logx.Info("user: remove screen %s", target)
+			logx.Info("user: remove screen %q", target)
 			err = s.Screens.Remove(target)
 		}
 		if err != nil {
@@ -181,7 +267,11 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 		} else {
 			http.Error(w, "no frame yet", http.StatusServiceUnavailable)
 		}
-	case path == "config" && r.Method == http.MethodPut:
+	case path == "config":
+		if r.Method != http.MethodPut {
+			badMethod(w, http.MethodPut)
+			return
+		}
 		var c Config
 		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&c); err != nil {
 			httpErr(w, 400, err)
@@ -199,7 +289,7 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 		}
 		logx.Info("settings saved")
 		writeJSON(w, nc)
-	case path == "panel/splash" && r.Method == http.MethodPost:
+	case path == "panel/splash":
 		a.PlaySplash()
 		writeJSON(w, "ok")
 	case path == "panel/reconnect":
@@ -216,17 +306,23 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		logx.Info("user: restart USB device")
-		a.Link.SetPaused(true)
-		time.Sleep(500 * time.Millisecond)
-		msg, err := restartPresent(a)
-		a.Link.SetPaused(false)
+		msg, err := func() (string, error) {
+			// Let go of the screen for the repair, then go back to how it
+			// was (a link the user had paused stays paused), whatever the
+			// repair does.
+			wasPaused := a.Link.Status().State == panel.StatePaused
+			a.Link.SetPaused(true)
+			defer a.Link.SetPaused(wasPaused)
+			time.Sleep(500 * time.Millisecond)
+			return restartPresent(a)
+		}()
 		if err != nil {
 			logx.Warn("device restart: %v", err)
 			httpErr(w, 500, err)
 			return
 		}
 		writeJSON(w, msg)
-	case path == "sensors/setup" && r.Method == http.MethodPost:
+	case path == "sensors/setup":
 		ss, ok := a.Plat.(sensorSetup)
 		if !ok {
 			httpErr(w, 400, fmt.Errorf("automatic setup is only available on Windows"))
@@ -238,7 +334,7 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, "ok")
-	case path == "themes-restore" && r.Method == http.MethodPost:
+	case path == "themes-restore":
 		if err := a.RestorePresets(); err != nil {
 			httpErr(w, 500, err)
 			return
@@ -251,13 +347,13 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 		}
 		a.Link.Kick()
 		writeJSON(w, "ok")
-	case path == "autostart" && r.Method == http.MethodPost:
+	case path == "autostart":
 		if err := a.Plat.SetAutostart(r.URL.Query().Get("on") == "1"); err != nil {
 			httpErr(w, 500, err)
 			return
 		}
 		writeJSON(w, a.Plat.Autostart())
-	case path == "crash/dismiss" && r.Method == http.MethodPost:
+	case path == "crash/dismiss":
 		s.App.DismissCrash()
 		writeJSON(w, true)
 	case path == "diagnostics" && r.Method == http.MethodGet:
@@ -269,12 +365,12 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 	case path == "support-log" && r.Method == http.MethodGet:
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		_, _ = io.WriteString(w, supportLog(a, 300))
-	case path == "report" && r.Method == http.MethodPost:
+	case path == "report":
 		u := reportURL(a)
 		logx.Info("user: opening a device report")
 		_ = a.Plat.OpenPath(u)
 		writeJSON(w, u)
-	case path == "open" && r.Method == http.MethodPost:
+	case path == "open":
 		target := a.DataDir
 		switch r.URL.Query().Get("what") {
 		case "logs":
@@ -313,6 +409,7 @@ func (s *Server) state(w http.ResponseWriter, a *App, id string) {
 		"themes":     a.ThemeNames(),
 		"shown":      a.ShownTheme(),
 		"mediaError": a.Renderer.MediaError(),
+		"themeError": a.ThemeError(),
 		"providers":  a.Sensors.Statuses(),
 		"admin":      a.Plat.IsAdmin(),
 		"conflicts":  a.Plat.ConflictingProcesses(),
@@ -362,10 +459,12 @@ func (s *Server) themes(w http.ResponseWriter, r *http.Request, a *App, parts []
 				return
 			}
 			writeJSON(w, name)
+		default:
+			badMethod(w, "GET, POST")
 		}
 		return
 	}
-	if parts[0] == "import" && r.Method == http.MethodPost {
+	if parts[0] == "import" && len(parts) == 1 {
 		name, err := s.importTheme(r, a)
 		if err != nil {
 			httpErr(w, 400, err)
@@ -378,6 +477,10 @@ func (s *Server) themes(w http.ResponseWriter, r *http.Request, a *App, parts []
 	sub := ""
 	if len(parts) > 1 {
 		sub = parts[1]
+	}
+	if (sub == "activate" || sub == "rename") && r.Method != http.MethodPost {
+		badMethod(w, http.MethodPost)
+		return
 	}
 	t, ok := a.Theme(name)
 	if !ok && !(sub == "" && r.Method == http.MethodPut) {
@@ -403,7 +506,7 @@ func (s *Server) themes(w http.ResponseWriter, r *http.Request, a *App, parts []
 			httpErr(w, 400, err)
 			return
 		}
-		logx.Info("theme deleted: %s", name)
+		logx.Info("theme deleted: %q", name)
 		writeJSON(w, "ok")
 	case sub == "activate":
 		_, err := a.UpdateConfig(func(c *Config) { c.ActiveTheme = name })
@@ -411,7 +514,7 @@ func (s *Server) themes(w http.ResponseWriter, r *http.Request, a *App, parts []
 			httpErr(w, 500, err)
 			return
 		}
-		logx.Info("theme activated: %s", name)
+		logx.Info("theme activated: %q", name)
 		writeJSON(w, "ok")
 	case sub == "rename":
 		if err := a.RenameTheme(name, r.URL.Query().Get("to")); err != nil {
@@ -424,11 +527,12 @@ func (s *Server) themes(w http.ResponseWriter, r *http.Request, a *App, parts []
 		if size < 60 || size > 480 {
 			size = 240
 		}
-		h := size * t.Height / max(t.Width, 1)
-		if ar, err := strconv.ParseFloat(r.URL.Query().Get("ar"), 64); err == nil && ar > 0.1 && ar < 10 {
-			h = int(float64(size) * ar) // draw at the screen's shape
+		ar := float64(t.Height) / float64(max(t.Width, 1))
+		if v, err := strconv.ParseFloat(r.URL.Query().Get("ar"), 64); err == nil && v > 0.1 && v < 10 {
+			ar = v // draw at the screen's shape
 		}
-		writeJPEG(w, a.RenderThumb(t, size, max(h, 8)))
+		tw, th := thumbSize(size, ar)
+		writeJPEG(w, a.RenderThumb(t, tw, th))
 	case sub == "edit.jpg":
 		img, _ := a.RenderEdit(t)
 		var buf bytes.Buffer
@@ -450,7 +554,7 @@ func (s *Server) themes(w http.ResponseWriter, r *http.Request, a *App, parts []
 		entries, _ := os.ReadDir(t.Dir)
 		var files []string
 		for _, e := range entries {
-			if !e.IsDir() && e.Name() != "theme.json" {
+			if !e.IsDir() && e.Name() != "theme.json" && !strings.HasSuffix(e.Name(), ".tmp") {
 				files = append(files, e.Name())
 			}
 		}
@@ -460,6 +564,19 @@ func (s *Server) themes(w http.ResponseWriter, r *http.Request, a *App, parts []
 	default:
 		httpErr(w, 404, fmt.Errorf("unknown theme action"))
 	}
+}
+
+// thumbSize is the thumbnail canvas for a width and a height/width ratio.
+// Both sides stay within 8..1024: a 1 x 2048 theme must not ask for a
+// canvas hundreds of megabytes large. A too-tall one shrinks, keeping its
+// shape as far as the limits allow.
+func thumbSize(width int, ar float64) (w, h int) {
+	const lo, hi = 8, 1024
+	fw, fh := float64(width), float64(width)*ar
+	if fh > hi {
+		fw, fh = fw*hi/fh, hi
+	}
+	return max(lo, min(int(fw), hi)), max(lo, min(int(fh), hi))
 }
 
 var mediaExt = map[string]bool{".png": true, ".jpg": true, ".jpeg": true, ".gif": true, ".webp": true, ".bmp": false,
@@ -482,7 +599,9 @@ func (s *Server) upload(r *http.Request, a *App, t *render.Theme) (string, error
 	}
 	name := strings.TrimSuffix(base, filepath.Ext(base))
 	name = badName.ReplaceAllString(name, "_")
-	if name == "" || strings.Contains(name, "..") {
+	// Same rules as files from a theme zip: no device names (CON, NUL,
+	// COM1...), no trailing dots or spaces.
+	if name == "" || strings.Contains(name, "..") || safeZipName(name+ext) != name+ext {
 		name = "media"
 	}
 	fname := name + ext
@@ -490,38 +609,95 @@ func (s *Server) upload(r *http.Request, a *App, t *render.Theme) (string, error
 	if !ok {
 		return "", fmt.Errorf("bad file name")
 	}
-	out, err := os.Create(dst)
+	tooBig := fmt.Errorf("%s is larger than %d MB", fname, maxImportFile>>20)
+	if hdr.Size > maxImportFile {
+		return "", tooBig
+	}
+	// Into a temp file first: a failed or oversized upload must not leave a
+	// cut-off file, or destroy the one it was replacing.
+	out, err := os.CreateTemp(t.Dir, "upload-*.tmp")
 	if err != nil {
 		return "", err
 	}
-	defer out.Close()
-	if _, err := io.Copy(out, io.LimitReader(f, maxImportFile)); err != nil {
-		out.Close()
-		os.Remove(dst)
+	tmp := out.Name()
+	n, err := io.Copy(out, io.LimitReader(f, maxImportFile+1))
+	if cerr := out.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil && n > maxImportFile {
+		err = tooBig
+	}
+	if err == nil {
+		err = os.Rename(tmp, dst)
+	}
+	if err != nil {
+		os.Remove(tmp)
 		return "", err
 	}
-	logx.Info("media uploaded to %s: %s", t.Name, fname)
+	logx.Info("media uploaded to %q: %q", t.Name, fname)
 	a.Wake()
 	return fname, nil
 }
 
+// exportTheme sends the theme folder as a zip. The zip is built completely
+// (in a temp file: a theme can hold large videos) before anything is sent,
+// so a file that can't be read gives an error instead of a broken download.
 func (s *Server) exportTheme(w http.ResponseWriter, t *render.Theme) {
-	w.Header().Set("Content-Type", "application/zip")
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.phosphor.zip"`, t.Name))
-	zw := zip.NewWriter(w)
-	entries, _ := os.ReadDir(t.Dir)
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
-		b, err := os.ReadFile(filepath.Join(t.Dir, e.Name()))
-		if err != nil {
-			continue
-		}
-		fw, _ := zw.Create(e.Name())
-		_, _ = fw.Write(b)
+	tmp, err := os.CreateTemp("", "phosphor-export-*.zip")
+	if err != nil {
+		httpErr(w, 500, err)
+		return
 	}
-	_ = zw.Close()
+	defer os.Remove(tmp.Name())
+	defer tmp.Close()
+	err = zipDir(tmp, t.Dir)
+	var size int64
+	if err == nil {
+		size, err = tmp.Seek(0, io.SeekCurrent)
+	}
+	if err == nil {
+		_, err = tmp.Seek(0, io.SeekStart)
+	}
+	if err != nil {
+		logx.Warn("export of theme %q failed: %v", t.Name, err)
+		httpErr(w, 500, fmt.Errorf("export failed: %w", err))
+		return
+	}
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.phosphor.zip"`, t.Name))
+	if _, err := io.Copy(w, tmp); err != nil {
+		logx.Warn("export of theme %q: %v", t.Name, err)
+	}
+}
+
+// zipDir writes the files of dir (not its subfolders or leftover temp
+// files) to w as a zip.
+func zipDir(w io.Writer, dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	zw := zip.NewWriter(w)
+	for _, e := range entries {
+		if e.IsDir() || strings.HasSuffix(e.Name(), ".tmp") {
+			continue
+		}
+		fw, err := zw.Create(e.Name())
+		if err != nil {
+			return err
+		}
+		f, err := os.Open(filepath.Join(dir, e.Name()))
+		if err != nil {
+			return err
+		}
+		_, err = io.Copy(fw, f)
+		f.Close()
+		if err != nil {
+			return err
+		}
+	}
+	return zw.Close()
 }
 
 // Theme zip limits: the zip itself, everything unpacked, and one media file.
@@ -647,6 +823,10 @@ func (s *Server) importTheme(r *http.Request, a *App) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	// Under saveMu from picking the name to saving, so two imports at once
+	// can't choose the same folder.
+	a.saveMu.Lock()
+	defer a.saveMu.Unlock()
 	base := name
 	for i := 2; ; i++ {
 		if _, exists := a.Theme(name); !exists {
@@ -654,22 +834,26 @@ func (s *Server) importTheme(r *http.Request, a *App) (string, error) {
 		}
 		name = fmt.Sprintf("%s (%d)", base, i)
 	}
-	dir := filepath.Join(a.ThemesDir, name)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", err
-	}
+	dir, fresh := a.newThemeDir(name)
+	err = os.MkdirAll(dir, 0o755)
 	for fn, b := range files {
-		if fn == "theme.json" {
-			continue
+		if err != nil {
+			break
 		}
-		if err := os.WriteFile(filepath.Join(dir, fn), b, 0o644); err != nil {
-			return "", err
+		if fn != "theme.json" {
+			err = os.WriteFile(filepath.Join(dir, fn), b, 0o644)
 		}
 	}
-	if err := a.SaveTheme(name, &theme); err != nil {
+	if err == nil {
+		err = a.saveThemeLocked(name, &theme)
+	}
+	if err != nil {
+		if fresh {
+			os.RemoveAll(dir) // don't leave half a theme behind
+		}
 		return "", err
 	}
-	logx.Info("theme imported: %s", name)
+	logx.Info("theme imported: %q", name)
 	return name, nil
 }
 
@@ -687,18 +871,24 @@ func screenInfo(a *App) map[string]any {
 		"vendor": vendor, "connected": connected, "label": p.String()}
 }
 
+// usbID cuts a device instance id or path down to "USB\VID_xxxx&PID_xxxx":
+// what follows is the serial number, which must not leave the machine.
+func usbID(device string) string {
+	if vid, pid, ok := panel.ParseUSBID(device); ok {
+		return fmt.Sprintf("USB\\VID_%04X&PID_%04X", vid, pid)
+	}
+	return ""
+}
+
 // reportURL builds a pre-filled GitHub device report. It carries the USB id
 // (not the serial number), the panel line and the app version only.
 func reportURL(a *App) string {
 	st := a.Link.Status()
-	hw := ""
-	if vid, pid, ok := panel.ParseUSBID(st.Device); ok {
-		hw = fmt.Sprintf("USB\\VID_%04X&PID_%04X", vid, pid)
-	}
+	hw := usbID(st.Device)
 	cooler := a.Config().Brand
 	notes := fmt.Sprintf("Phosphor %s\nState: %s\nAuto-recoveries: %d", Version, st.State, st.Recoveries)
 	if st.LastError != "" {
-		notes += "\nLast error: " + st.LastError
+		notes += "\nLast error: " + logx.Sanitize(st.LastError)
 	}
 	// Recent warnings/errors and any crash, trimmed to keep the URL short.
 	var warn []string
@@ -712,7 +902,7 @@ func reportURL(a *App) string {
 	}
 	extra := ""
 	if c := a.LastCrash(); c != "" {
-		extra += "\n\nCrash in the previous run:\n```\n" + c + "\n```"
+		extra += "\n\nCrash in the previous run:\n```\n" + logx.Sanitize(c) + "\n```"
 	}
 	if len(warn) > 0 {
 		extra += "\n\nRecent warnings:\n```\n" + logx.Sanitize(strings.Join(warn, "\n")) + "\n```"
@@ -740,7 +930,7 @@ func supportLog(a *App, n int) string {
 		fmt.Fprintf(&b, "Screen: %s\n", p)
 	}
 	if c := a.LastCrash(); c != "" {
-		b.WriteString("\nCrash in the previous run:\n" + c + "\n")
+		b.WriteString("\nCrash in the previous run:\n" + logx.Sanitize(c) + "\n")
 	}
 	b.WriteString("\nRecent log:\n")
 	b.WriteString(logx.Sanitize(strings.Join(logx.Tail(n), "\n")))
