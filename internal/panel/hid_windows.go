@@ -57,6 +57,8 @@ type hidTransport struct {
 	h        windows.Handle
 	in, out  int // report sizes including the report id byte
 	feat     int
+	page     uint16 // HID usage page and usage of this collection
+	usage    uint16
 	closed   bool
 	closeMu  sync.Mutex  // one Close at a time
 	shut     bool        // Close has finished (under closeMu)
@@ -126,6 +128,7 @@ func openHIDPath(path string) (*hidTransport, error) {
 		return nil, fmt.Errorf("CreateEvent: %w", err)
 	}
 	return &hidTransport{h: h, in: int(caps.InputLen), out: int(caps.OutputLen), feat: int(caps.FeatureLen),
+		page: caps.UsagePage, usage: caps.Usage,
 		rdEvent: rd, wrEvent: wr, pathName: path,
 		rdOv: new(windows.Overlapped), wrOv: new(windows.Overlapped)}, nil
 }
