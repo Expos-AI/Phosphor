@@ -19,6 +19,7 @@ var (
 	procHidFreePreparsed    = modHID.NewProc("HidD_FreePreparsedData")
 	procHidPGetCaps         = modHID.NewProc("HidP_GetCaps")
 	procHidSetFeature       = modHID.NewProc("HidD_SetFeature")
+	procHidGetFeature       = modHID.NewProc("HidD_GetFeature")
 	procHidFlushQueue       = modHID.NewProc("HidD_FlushQueue")
 )
 
@@ -228,6 +229,17 @@ func (t *hidTransport) SetFeature(buf []byte) error {
 		return fmt.Errorf("HidD_SetFeature: %w", e)
 	}
 	return nil
+}
+
+func (t *hidTransport) GetFeature(id byte) ([]byte, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	b := make([]byte, max(t.feat, 2))
+	b[0] = id
+	if r, _, e := procHidGetFeature.Call(uintptr(t.h), uintptr(unsafe.Pointer(&b[0])), uintptr(len(b))); r == 0 {
+		return nil, fmt.Errorf("HidD_GetFeature: %w", e)
+	}
+	return b, nil
 }
 
 func (t *hidTransport) Flush() {

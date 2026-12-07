@@ -6,6 +6,7 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
@@ -27,17 +28,38 @@ import (
 
 func main() {
 	tray := flag.Bool("tray", false, "start in the notification area")
+	device := flag.String("device", "", "drive only this screen (VID:PID, e.g. 345F:9132); run one instance per extra screen")
 	flag.Parse()
+
+	// An instance started for one screen gets its own settings, themes,
+	// single-instance lock and logon task, so it runs beside the main one.
+	var devVID, devPID uint16
+	suffix := ""
+	if *device != "" {
+		v, p, ok := panel.ParseUSBID("VID_" + strings.Replace(strings.ToUpper(*device), ":", "&PID_", 1))
+		if !ok {
+			messageBox("Phosphor", "-device wants VID:PID, for example 345F:9132")
+			return
+		}
+		if panel.Lookup(v, p) == nil {
+			messageBox("Phosphor", fmt.Sprintf("%04X:%04X isn't a screen Phosphor supports (see Supported coolers in the README)", v, p))
+			return
+		}
+		devVID, devPID = v, p
+		suffix = fmt.Sprintf("-%04X-%04X", v, p)
+		taskName += suffix
+		taskArgs += fmt.Sprintf(" -device %04X:%04X", v, p)
+	}
 
 	pSetDpiAwarenessCtx.Call(^uintptr(3)) // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 (-4)
 
-	dataDir := filepath.Join(os.Getenv("APPDATA"), "Phosphor")
-	migrated := migrateDataDir(dataDir) // carries over a FrostPanel install
+	dataDir := filepath.Join(os.Getenv("APPDATA"), "Phosphor"+suffix)
+	migrated := suffix == "" && migrateDataDir(dataDir) // carries over a FrostPanel install
 	_ = os.MkdirAll(dataDir, 0o755)
 	urlFile := filepath.Join(dataDir, "ui.url")
 
 	// One instance only; a second launch just opens the first one's window.
-	mutex, err := windows.CreateMutex(nil, false, u16(`Local\Phosphor.SingleInstance`))
+	mutex, err := windows.CreateMutex(nil, false, u16(`Local\Phosphor.SingleInstance`+suffix))
 	if err == windows.ERROR_ALREADY_EXISTS {
 		if b, rerr := os.ReadFile(urlFile); rerr == nil {
 			u := strings.TrimSpace(string(b))
@@ -62,16 +84,20 @@ func main() {
 	}
 	if migrated {
 		logx.Info("carried over settings and themes from FrostPanel")
-	} else {
+	} else if suffix == "" {
 		stopLegacyInstance() // an old FrostPanel.exe would fight over the panel
+	}
+	if suffix != "" {
+		logx.Info("driving only %04X:%04X (-device)", devVID, devPID)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	backend := panel.NewBackend()
+	backend := panel.Select(panel.NewBackend(), devVID, devPID)
 	var a *app.App
-	setup := &sensorSetup{dir: filepath.Join(dataDir, "lhm"), setLHMDir: func(d string) {
+	// Every instance shares the main one's sensor download.
+	setup := &sensorSetup{dir: filepath.Join(os.Getenv("APPDATA"), "Phosphor", "lhm"), setLHMDir: func(d string) {
 		if a != nil {
 			_, _ = a.UpdateConfig(func(c *app.Config) { c.LHMPath = d })
 		}
@@ -119,7 +145,9 @@ func main() {
 		_ = logx.Init(filepath.Join(dataDir, "logs"), true)
 	}
 	app.SetLHMLocator(sensors.FindLHM)
-	go migrateSettings(a, plat)
+	if suffix == "" {
+		go migrateSettings(a, plat) // FrostPanel leftovers belong to the main instance
+	}
 
 	if names := plat.ConflictingProcesses(); len(names) > 0 {
 		logx.Warn("%s is running and may hold the screen; close it from the Phosphor window", strings.Join(names, ", "))
@@ -133,7 +161,11 @@ func main() {
 	}
 	_ = os.WriteFile(urlFile, []byte(srv.URL), 0o600)
 
-	t := &Tray{Tip: "Phosphor"}
+	title := "Phosphor"
+	if suffix != "" {
+		title = fmt.Sprintf("Phosphor (%04X:%04X)", devVID, devPID)
+	}
+	t := &Tray{Tip: title}
 	// A panic in one of these would kill the process; remove the tray icon
 	// first so no ghost icon is left, then let it crash (the trace goes to
 	// crash.log and the next start offers to report it).
@@ -152,7 +184,7 @@ func main() {
 	safeGo("sensors", func() { hub.Run(ctx) })
 	safeGo("panel link", func() { link.Run(ctx) })
 	safeGo("render loop", func() { a.Run(ctx) })
-	win := &window{url: srv.URL, dataDir: dataDir}
+	win := &window{url: srv.URL, dataDir: dataDir, title: title}
 	var hintOnce sync.Once
 	win.onClosed = func() {
 		hintOnce.Do(func() {
@@ -223,6 +255,7 @@ func main() {
 // falling back to the default browser.
 type window struct {
 	url, dataDir string
+	title        string
 	onClosed     func()
 	mu           sync.Mutex
 	wv           webview2.WebView
@@ -247,7 +280,7 @@ func (w *window) open() {
 			AutoFocus: true,
 			DataPath:  filepath.Join(w.dataDir, "webview"),
 			WindowOptions: webview2.WindowOptions{
-				Title: "Phosphor", Width: 1280, Height: 820, IconId: appIconID, Center: true,
+				Title: w.title, Width: 1280, Height: 820, IconId: appIconID, Center: true,
 			},
 		})
 		if wv == nil {

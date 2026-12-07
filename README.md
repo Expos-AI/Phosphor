@@ -83,6 +83,7 @@ Updating: close Phosphor and run the new exe. Settings and themes carry over (fr
 | NZXT | Kraken 2023, Kraken Elite 2023 | 1E71:300E, 1E71:300C | untested |
 | NZXT | Kraken Plus 2024, Kraken Elite RGB 2024 | 1E71:3014, 1E71:3012 | untested |
 | Corsair | iCUE H100i/H150i/H170i Elite LCD (and LCD upgrade kit), iCUE LINK LCD (Titan), XC7 RGB Elite LCD | 1B1C:0C39, 0C33, 0C4E, 0C42 | untested |
+| MacroSilicon (Myth.Cool) | Valkyrie 320×240 and other MS9132 screens set up by Myth.Cool | 345F:9132 | tested, [second instance](#more-than-one-screen) |
 
 "Untested" means the driver follows the protocol other projects documented but nobody has run Phosphor on that cooler yet. If you have one, [let me know how it goes](../../issues/new?template=device_report.yml), even if it just works.
 
@@ -94,6 +95,17 @@ Notes:
 - Thermalright HID screens work with the normal Windows driver. If you swapped it to WinUSB with Zadig for another tool, that works too.
 - The automatic USB repair (restarting/reinstalling the device) only runs on Thermalright screens. Other brands just reconnect.
 - Lian Li, ASUS, MSI, DeepCool and other brands aren't supported yet because their protocols haven't been documented anywhere I could find.
+- MacroSilicon MS9132 screens (Myth.Cool's Valkyrie) use the libusb-win32 driver that Myth.Cool installs, so install Myth.Cool once and then close it. The same chip ships in plain USB-to-HDMI adapters, so Phosphor only drives it in an instance started for it (below).
+
+### More than one screen
+
+One Phosphor drives one screen. For a second screen, start another Phosphor for it with `-device VID:PID` (as admin, like the first):
+
+```powershell
+Start-Process .\Phosphor.exe -ArgumentList '-device 345F:9132' -Verb RunAs
+```
+
+That instance has its own settings and themes (`%APPDATA%\Phosphor-345F-9132`), its own tray icon and its own Start with Windows entry; turn that on in both windows. The main instance leaves MS9132 screens alone. Two screens with the same USB ID aren't supported yet.
 
 ## Troubleshooting
 

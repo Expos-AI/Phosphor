@@ -52,6 +52,7 @@ const (
 	BusHIDOrWinUSB            // HID normally, WinUSB if the user rebound it (Zadig)
 	BusSCSI                   // USB mass storage, driven with SCSI pass-through
 	BusHIDBulk                // HID for control plus a WinUSB bulk interface (NZXT)
+	BusMSDisplay              // HID for control plus a libusb0 bulk interface (MacroSilicon)
 )
 
 // Model is one supported USB device.
@@ -66,6 +67,10 @@ type Model struct {
 	Round         bool
 	// Conflicts are the vendor's own programs that hold the device.
 	Conflicts []string
+	// OptIn models are only driven by an instance started for them
+	// (-device VID:PID): the same chip also ships in plain USB-to-HDMI
+	// adapters, so Phosphor must never grab one on its own.
+	OptIn bool
 }
 
 func (m *Model) String() string { return m.Vendor + " " + m.Name }
@@ -77,6 +82,7 @@ var (
 	trConflicts      = []string{"trcc.exe", "usblcdnew.exe", "usblcd.exe"}
 	nzxtConflicts    = []string{"nzxt cam.exe"}
 	corsairConflicts = []string{"icue.exe"}
+	msdConflicts     = []string{"mythcool.exe", "mythcoollauncher.exe"}
 )
 
 // Catalog lists every panel Phosphor knows how to drive.
@@ -108,6 +114,11 @@ var Catalog = []*Model{
 	{VID: 0x1B1C, PID: 0x0C33, Vendor: "Corsair", Name: "Elite LCD Upgrade Kit", Bus: BusHID, Driver: corsairLCD{}, Width: 480, Height: 480, Round: true, Conflicts: corsairConflicts},
 	{VID: 0x1B1C, PID: 0x0C4E, Vendor: "Corsair", Name: "iCUE LINK LCD", Bus: BusHID, Driver: corsairLCD{}, Width: 480, Height: 480, Round: true, Conflicts: corsairConflicts},
 	{VID: 0x1B1C, PID: 0x0C42, Vendor: "Corsair", Name: "XC7 RGB Elite LCD", Bus: BusHID, Driver: corsairLCD{}, Width: 480, Height: 480, Round: true, Conflicts: corsairConflicts},
+
+	// MacroSilicon MS9132 USB display chip (Valkyrie 320x240 and other
+	// Myth.Cool screens). Width/Height are the fallback when the chip's
+	// flash carries no panel timing.
+	{VID: 0x345F, PID: 0x9132, Vendor: "MacroSilicon", Name: "USB display (MS9132)", Bus: BusMSDisplay, Driver: msDisplay{}, Width: 320, Height: 240, Conflicts: msdConflicts, OptIn: true},
 }
 
 // Lookup finds the catalog entry for a USB id.
@@ -152,6 +163,12 @@ type ReportWriter interface {
 // FeatureSetter sends HID feature reports (buf[0] is the report id).
 type FeatureSetter interface {
 	SetFeature(buf []byte) error
+}
+
+// FeatureGetter reads a HID feature report; the result starts with the
+// report id byte.
+type FeatureGetter interface {
+	GetFeature(id byte) ([]byte, error)
 }
 
 // Flusher drops queued input reports.

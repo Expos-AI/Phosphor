@@ -108,7 +108,7 @@ func (WinUSB) Find() ([]DeviceRef, error) {
 		switch m.Bus {
 		case BusWinUSB:
 			ref.Path = usbDevicePath(id)
-		case BusHID, BusHIDBulk:
+		case BusHID, BusHIDBulk, BusMSDisplay:
 			ref.HIDPath = first(hidPaths(vid, pid))
 		case BusHIDOrWinUSB:
 			if ref.HIDPath = first(hidPaths(vid, pid)); ref.HIDPath == "" {
@@ -203,6 +203,8 @@ func (b WinUSB) Open(ref DeviceRef) (Transport, error) {
 		if ref.HIDPath != "" {
 			return openHID(hidPaths(ref.Model.VID, ref.Model.PID), 1)
 		}
+	case BusMSDisplay:
+		return openMSD(ref)
 	case BusHIDBulk:
 		if ref.BulkPath == "" {
 			return nil, errors.New("the screen's image interface isn't available (close the vendor's software, or replug the cooler)")

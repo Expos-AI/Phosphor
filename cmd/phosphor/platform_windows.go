@@ -21,7 +21,11 @@ import (
 	"github.com/Expos-AI/phosphor/internal/panel"
 )
 
-const taskName = "Phosphor"
+// taskName and taskArgs get a per-screen suffix for -device instances.
+var (
+	taskName = "Phosphor"
+	taskArgs = "--tray"
+)
 
 // conflictCache remembers which vendor programs matter for the screens
 // that are plugged in (TRCC for Thermalright, CAM for NZXT, iCUE for Corsair).
@@ -189,8 +193,8 @@ func (w winPlatform) SetAutostart(on bool) error {
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
     <Priority>5</Priority>
   </Settings>
-  <Actions Context="Author"><Exec><Command>%s</Command><Arguments>--tray</Arguments><WorkingDirectory>%s</WorkingDirectory></Exec></Actions>
-</Task>`, xmlEsc(user), xmlEsc(user), xmlEsc(exe), xmlEsc(filepath.Dir(exe)))
+  <Actions Context="Author"><Exec><Command>%s</Command><Arguments>%s</Arguments><WorkingDirectory>%s</WorkingDirectory></Exec></Actions>
+</Task>`, xmlEsc(user), xmlEsc(user), xmlEsc(exe), xmlEsc(taskArgs), xmlEsc(filepath.Dir(exe)))
 	tmp := filepath.Join(os.TempDir(), "phosphor-task.xml")
 	u := utf16.Encode([]rune(xml))
 	b := []byte{0xFF, 0xFE}

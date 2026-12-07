@@ -62,6 +62,42 @@ type Transport interface {
 	Close() error
 }
 
+// Select limits a backend to one device (vid/pid non-zero), or, with vid 0,
+// to every device that isn't opt-in. Each Phosphor instance drives one
+// screen; a second instance is started per extra screen with -device.
+func Select(b Backend, vid, pid uint16) Backend { return selectBackend{b, vid, pid} }
+
+type selectBackend struct {
+	Backend
+	vid, pid uint16
+}
+
+func (s selectBackend) Find() ([]DeviceRef, error) {
+	refs, err := s.Backend.Find()
+	out := refs[:0:0]
+	for _, r := range refs {
+		if r.Model == nil {
+			continue
+		}
+		if s.vid != 0 {
+			if r.Model.VID == s.vid && r.Model.PID == s.pid {
+				out = append(out, r)
+			}
+		} else if !r.Model.OptIn {
+			out = append(out, r)
+		}
+	}
+	return out, err
+}
+
+// FailedPorts passes through to the wrapped backend when it has it.
+func (s selectBackend) FailedPorts() ([]DeviceRef, error) {
+	if f, ok := s.Backend.(interface{ FailedPorts() ([]DeviceRef, error) }); ok {
+		return f.FailedPorts()
+	}
+	return nil, nil
+}
+
 // Backend finds, opens and (if allowed) power-cycles panels.
 type Backend interface {
 	Find() ([]DeviceRef, error)
