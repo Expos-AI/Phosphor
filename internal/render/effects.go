@@ -168,7 +168,16 @@ type conicKey struct {
 var conicCache = struct {
 	sync.Mutex
 	m map[conicKey][]float32
+	n int // floats held
 }{m: map[conicKey][]float32{}}
+
+// The cache is shared by every screen and the thumbnails. A theme has a
+// handful of rings; the float budget (64 MB) is what bounds it when the
+// tables are full-screen ones.
+const (
+	conicMaxEntries = 64
+	conicMaxFloats  = 16 << 20
+)
 
 // conicGrad builds an angular gradient around (cx,cy): t runs 0→1 from
 // start over sweep degrees (clockwise, 0 = 12 o'clock).
@@ -180,7 +189,10 @@ func conicGrad(ar *arena, rect image.Rectangle, cx, cy, start, sweep float64, st
 	key := conicKey{rect, cx, cy}
 	conicCache.Lock()
 	angs, ok := conicCache.m[key]
+	conicCache.Unlock()
 	if !ok {
+		// Built without the lock, so one screen's new ring doesn't stall the
+		// others; two building the same table is harmless.
 		angs = make([]float32, rect.Dx()*rect.Dy())
 		i := 0
 		for y := rect.Min.Y; y < rect.Max.Y; y++ {
@@ -193,12 +205,21 @@ func conicGrad(ar *arena, rect image.Rectangle, cx, cy, start, sweep float64, st
 				i++
 			}
 		}
-		if len(conicCache.m) >= 16 { // a theme has a handful of rings
-			clear(conicCache.m)
+		conicCache.Lock()
+		for k, v := range conicCache.m { // make room, one table at a time
+			if len(conicCache.m) < conicMaxEntries && conicCache.n+len(angs) <= conicMaxFloats {
+				break
+			}
+			delete(conicCache.m, k)
+			conicCache.n -= len(v)
+		}
+		if old, dup := conicCache.m[key]; dup {
+			conicCache.n -= len(old)
 		}
 		conicCache.m[key] = angs
+		conicCache.n += len(angs)
+		conicCache.Unlock()
 	}
-	conicCache.Unlock()
 	st := float32(math.Mod(math.Mod(start, 360)+360, 360))
 	sw := float32(sweep)
 	ts := ar.floats(len(angs))
@@ -286,10 +307,14 @@ func blurDir(src, dst []uint8, w, h, stride, r int, horiz bool) {
 	}
 }
 
+// maxGlowRadius is in screen pixels: the blur's cost grows with it, and a
+// bloom wider than this is a flat haze anyway.
+const maxGlowRadius = 1024
+
 // withGlow draws via fn into a transparent layer covering box, then lays a
 // blurred, brightened copy (the neon bloom) and the sharp layer onto dst.
 func withGlow(ar *arena, dst *image.RGBA, box image.Rectangle, radius float64, fn func(layer *image.RGBA)) {
-	rad := int(math.Max(1, radius))
+	rad := int(clampTo(radius, 1, maxGlowRadius))
 	box = box.Inset(-3 * rad).Intersect(dst.Bounds())
 	if box.Empty() {
 		return
@@ -337,7 +362,7 @@ func sunLayer(ar *arena, dst *image.RGBA, cx, cy, d float64, stops []color.NRGBA
 	p.begin()
 	p.circle(cx, cy, r)
 	p.fillSrc(linearGrad(ar, box, stops, 90, 0, false))
-	if bands > 0 {
+	if bands = min(bands, maxCount); bands > 0 {
 		top := cy + r*0.05
 		span := cy + r - top
 		for i := 0; i < bands; i++ {
@@ -368,6 +393,7 @@ func gridLayer(ar *arena, dst *image.RGBA, rect image.Rectangle, col color.NRGBA
 	if lines < 2 {
 		lines = 10
 	}
+	lines = min(lines, maxGridLines)
 	layer := ar.rgba(rect)
 	p := newPainter(ar, layer)
 	x0, y0 := float64(rect.Min.X), float64(rect.Min.Y)

@@ -1,7 +1,9 @@
 package render
 
 import (
+	"bufio"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"image"
 	"image/color"
@@ -13,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +24,7 @@ import (
 	_ "golang.org/x/image/webp"
 
 	"github.com/Expos-AI/phosphor/internal/logx"
+	"github.com/Expos-AI/phosphor/internal/lowpriv"
 )
 
 // Media limits. A crafted image can declare huge dimensions in a few bytes
@@ -31,7 +35,96 @@ const (
 	maxImagePixels = 40 << 20  // 40 megapixels
 	maxGIFFile     = 64 << 20  // bytes
 	gifBudget      = 192 << 20 // decoded frames kept in memory
+
+	// gif.DecodeAll keeps every frame, one byte per pixel, before anything
+	// is scaled. A 64 MB file can hold thousands of 8192x4096 frames (tens
+	// of GB, and running out of memory can't be recovered from), so the
+	// frames are counted before decoding.
+	maxGIFFrames     = 4000
+	gifDecodeBudget  = 256 << 20
+	gifFrameOverhead = 8 << 10 // image header and a local colour table
 )
+
+// scanGIF walks a GIF's blocks without decompressing anything and returns
+// the logical screen size, the frame count and the bytes DecodeAll would
+// allocate. It reads each block exactly as image/gif does, quirks included
+// (a plain-text extension is 13 bytes whatever its size byte says), so a
+// file can't show the two a different number of frames. It stops quietly at
+// anything malformed: the decoder stops there too, and reports it.
+func scanGIF(r io.Reader) (w, h, frames int, total int64) {
+	br := bufio.NewReader(r)
+	var b [256]byte
+	read := func(n int) bool { _, err := io.ReadFull(br, b[:n]); return err == nil }
+	skip := func(n int) bool { _, err := br.Discard(n); return err == nil }
+	table := func(flags byte) bool { return flags&0x80 == 0 || skip(3<<(flags&7+1)) }
+	block := func() int { // skips one sub-block; 0 = terminator, -1 = end of data
+		n, err := br.ReadByte()
+		if err != nil || !skip(int(n)) {
+			return -1
+		}
+		return int(n)
+	}
+	if !read(13) || string(b[:3]) != "GIF" {
+		return
+	}
+	w, h = int(binary.LittleEndian.Uint16(b[6:])), int(binary.LittleEndian.Uint16(b[8:]))
+	if !table(b[10]) {
+		return
+	}
+	for {
+		c, err := br.ReadByte()
+		if err != nil {
+			return
+		}
+		switch c {
+		case 0x2C: // image: descriptor, colour table, LZW code size, data
+			if !read(9) {
+				return
+			}
+			frames++
+			total += int64(binary.LittleEndian.Uint16(b[4:]))*int64(binary.LittleEndian.Uint16(b[6:])) + gifFrameOverhead
+			if !table(b[8]) || !skip(1) {
+				return
+			}
+		case 0x21:
+			if !read(1) {
+				return
+			}
+			switch b[0] {
+			case 0x01: // plain text
+				if !skip(13) {
+					return
+				}
+			case 0xF9: // graphic control: always 6 bytes
+				if !read(6) || b[0] != 4 || b[5] != 0 {
+					return
+				}
+				continue
+			case 0xFE: // comment
+			case 0xFF: // application
+				if !read(1) {
+					return
+				}
+				n := int(b[0])
+				if !read(n) {
+					return
+				}
+				if string(b[:n]) == "NETSCAPE2.0" && block() < 0 {
+					return
+				}
+			default:
+				return
+			}
+		default: // trailer, or something the decoder rejects
+			return
+		}
+		for n := 1; n != 0; {
+			if n = block(); n < 0 {
+				return
+			}
+		}
+	}
+}
 
 // checkImageSize reads only the header and rewinds f.
 func checkImageSize(f *os.File) error {
@@ -138,6 +231,13 @@ func loadGIF(path string, w, h int, fit string) (*gifAnim, error) {
 	if err := checkImageSize(f); err != nil {
 		return nil, err
 	}
+	sw, sh, frames, total := scanGIF(f)
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	if frames > maxGIFFrames || total > gifDecodeBudget {
+		return nil, fmt.Errorf("GIF is too large to animate: %d frames at %dx%d", frames, sw, sh)
+	}
 	g, err := gif.DecodeAll(f)
 	if err != nil {
 		return nil, err
@@ -212,8 +312,16 @@ func (a *gifAnim) at(t time.Duration) *image.RGBA {
 }
 
 // FFmpegPath finds ffmpeg.exe (TRCC ships one, which we can reuse).
+// ExtraFFmpegDir is one more folder to look for ffmpeg.exe in: the folder
+// Phosphor was unzipped to, when the running exe is the copy the logon task
+// starts from somewhere else. Set once at start, before any renderer runs.
+var ExtraFFmpegDir string
+
 func FFmpegPath(hint string) string {
 	cands := []string{hint}
+	if ExtraFFmpegDir != "" {
+		cands = append(cands, filepath.Join(ExtraFFmpegDir, "ffmpeg.exe"))
+	}
 	if p, err := exec.LookPath("ffmpeg"); err == nil {
 		cands = append(cands, p)
 	}
@@ -240,15 +348,29 @@ func FFmpegPath(hint string) string {
 type videoStream struct {
 	key    string
 	cancel context.CancelFunc
+	done   chan struct{} // closed when the decoder goroutine has ended
 	mu     sync.Mutex
 	frame  *image.RGBA
 	err    error
 }
 
+// ffmpeg is restarted when it exits: after 2 s at first, then twice as long
+// each time up to a minute, so a missing or corrupt file doesn't start a
+// process every two seconds for as long as the theme is shown. A run that
+// delivered frames for a while puts the delay back.
+var (
+	videoRetryMin = 2 * time.Second
+	videoRetryMax = time.Minute
+	videoHealthy  = 10 * time.Second
+)
+
 func startVideo(ffmpeg, path string, w, h int, fit string, fps int) *videoStream {
 	ctx, cancel := context.WithCancel(context.Background())
-	v := &videoStream{cancel: cancel}
-	go v.loop(ctx, ffmpeg, path, w, h, fit, fps)
+	v := &videoStream{cancel: cancel, done: make(chan struct{})}
+	go func() {
+		defer close(v.done)
+		v.loop(ctx, ffmpeg, path, w, h, fit, fps)
+	}()
 	return v
 }
 
@@ -263,50 +385,102 @@ func (v *videoStream) loop(ctx context.Context, ffmpeg, path string, w, h int, f
 		vf = fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d", w, h, w, h)
 	}
 	vf += fmt.Sprintf(",fps=%d", fps)
+	// Two buffers: ffmpeg fills back, then it is swapped with the
+	// published frame. latestInto copies under the lock, so neither
+	// buffer is ever read while being written, and nothing is
+	// allocated per frame.
+	back := image.NewRGBA(image.Rect(0, 0, w, h))
+	delay, logged := videoRetryMin, ""
 	for ctx.Err() == nil {
-		cmd := exec.CommandContext(ctx, ffmpeg, "-hide_banner", "-loglevel", "error", "-re", "-stream_loop", "-1",
-			"-i", path, "-an", "-vf", vf, "-f", "rawvideo", "-pix_fmt", "rgba", "-")
-		hideWindow(cmd)
-		out, err := cmd.StdoutPipe()
-		if err != nil {
-			v.setErr(err)
-			return
-		}
-		var stderr strings.Builder
-		cmd.Stderr = &stderr
-		if err := cmd.Start(); err != nil {
-			v.setErr(fmt.Errorf("ffmpeg: %w", err))
-			return
-		}
-		// Two buffers: ffmpeg fills back, then it is swapped with the
-		// published frame. latestInto copies under the lock, so neither
-		// buffer is ever read while being written, and nothing is
-		// allocated per frame.
-		back := image.NewRGBA(image.Rect(0, 0, w, h))
-		for {
-			if _, err := io.ReadFull(out, back.Pix); err != nil {
-				break
-			}
-			v.mu.Lock()
-			if v.frame == nil {
-				v.frame = image.NewRGBA(back.Rect)
-			}
-			v.frame, back = back, v.frame
-			v.err = nil
-			v.mu.Unlock()
-		}
-		_ = cmd.Wait()
+		start := time.Now()
+		frames, err := v.run(ctx, ffmpeg, path, vf, &back)
 		if ctx.Err() != nil {
 			return
 		}
-		logx.Warn("video: ffmpeg exited (%s), restarting", strings.TrimSpace(stderr.String()))
-		v.setErr(fmt.Errorf("ffmpeg: %s", strings.TrimSpace(stderr.String())))
+		if frames > 0 && time.Since(start) >= videoHealthy {
+			delay, logged = videoRetryMin, ""
+		}
+		v.setErr(err)
+		if msg := err.Error(); msg != logged { // once per problem, not once per retry
+			logx.Warn("video: %s (retrying)", msg)
+			logged = msg
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(2 * time.Second):
+		case <-time.After(delay):
 		}
+		delay = min(2*delay, videoRetryMax)
 	}
+}
+
+// ffmpeg prefixes its messages with "[mov,mp4 @ 000001d2c3b4a5f6]"; the
+// address differs on every run and would make the same error look new.
+var ffmpegAddr = regexp.MustCompile(` @ (0x)?[0-9a-fA-F]+\]`)
+
+// run plays the file with one ffmpeg process until it exits or ctx ends,
+// and returns how many frames arrived and why it stopped. ffmpeg loops the
+// file itself, so coming back at all means something went wrong.
+func (v *videoStream) run(ctx context.Context, ffmpeg, path, vf string, back **image.RGBA) (int, error) {
+	// The media file comes with the theme: the whitelist keeps one that is
+	// really a playlist from making ffmpeg fetch URLs.
+	cmd := exec.CommandContext(ctx, ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-re", "-stream_loop", "-1",
+		"-protocol_whitelist", "file,pipe", "-i", path, "-an", "-vf", vf, "-f", "rawvideo", "-pix_fmt", "rgba", "-")
+	cmd.WaitDelay = 2 * time.Second // Wait must not hang on a pipe something else still holds
+	hideWindow(cmd)
+	// ffmpeg parses a file from anywhere and may itself be a file any
+	// program could have replaced: it never runs with our admin rights.
+	if err := lowpriv.Apply(cmd); err != nil {
+		return 0, fmt.Errorf("ffmpeg was not started: it could not be given ordinary user rights (%w)", err)
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return 0, fmt.Errorf("ffmpeg: %w", err)
+	}
+	var stderr headBuf
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return 0, fmt.Errorf("ffmpeg: %w", err)
+	}
+	// Killing ffmpeg (CommandContext does) normally ends the read below;
+	// closing our end of the pipe ends it whatever happens to the process.
+	unblock := context.AfterFunc(ctx, func() { out.Close() })
+	frames := 0
+	for {
+		if _, err := io.ReadFull(out, (*back).Pix); err != nil {
+			break
+		}
+		frames++
+		v.mu.Lock()
+		if v.frame == nil {
+			v.frame = image.NewRGBA((*back).Rect)
+		}
+		v.frame, *back = *back, v.frame
+		v.err = nil
+		v.mu.Unlock()
+	}
+	unblock()
+	_ = cmd.Process.Kill() // it may have closed its output and stayed alive
+	werr := cmd.Wait()
+	msg := strings.TrimSpace(ffmpegAddr.ReplaceAllString(string(stderr.b), "]"))
+	if msg == "" && werr != nil {
+		msg = werr.Error()
+	}
+	if msg == "" {
+		msg = "stopped without an error message"
+	}
+	return frames, fmt.Errorf("ffmpeg: %s", msg)
+}
+
+// headBuf keeps the first 2 KB written to it: a broken file can make ffmpeg
+// print errors for as long as it runs.
+type headBuf struct{ b []byte }
+
+func (h *headBuf) Write(p []byte) (int, error) {
+	if room := 2048 - len(h.b); room > 0 {
+		h.b = append(h.b, p[:min(room, len(p))]...)
+	}
+	return len(p), nil
 }
 
 func (v *videoStream) setErr(err error) { v.mu.Lock(); v.err = err; v.mu.Unlock() }

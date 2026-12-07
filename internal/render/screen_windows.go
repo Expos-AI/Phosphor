@@ -50,7 +50,7 @@ func captureScreen(r Rect, dst *image.RGBA) (*image.RGBA, error) {
 		h, _, _ := procGetSystemMetrics.Call(1) // SM_CYSCREEN
 		r = Rect{0, 0, int(w), int(h)}
 	}
-	if r.W > 8192 || r.H > 8192 || r.W <= 0 || r.H <= 0 {
+	if r.W > maxImageSide || r.H > maxImageSide || r.W <= 0 || r.H <= 0 || r.W*r.H > maxImagePixels {
 		return nil, fmt.Errorf("capture area %dx%d is out of range", r.W, r.H)
 	}
 	screen, _, _ := procGetDC.Call(0)

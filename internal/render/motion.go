@@ -107,11 +107,16 @@ type rainState struct {
 	atlasKey   string
 }
 
+const maxRainCell = 256 // px; a real rain font is 16-30 design units
+
 func (r *Renderer) drawRain(dst *image.RGBA, t *Theme, wd *Widget, g geom, c Context) {
 	size := wd.Size * g.s
 	if size < 6 {
 		size = 16 * g.s
 	}
+	// One mask per glyph is kept at this size, and the column count is the
+	// width divided by it.
+	size = clampTo(size, 1, maxRainCell)
 	rect := rectOf(g.x, g.y, g.w, g.h).Intersect(dst.Bounds())
 	if rect.Empty() {
 		return
@@ -223,6 +228,7 @@ func (r *Renderer) drawWarp(p *painter, t *Theme, wd *Widget, g geom, c Context)
 	if n <= 0 {
 		n = 220
 	}
+	n = min(n, maxCount)
 	st := r.state("warp:" + t.Name + "/" + wd.ID)
 	dt := r.dt(st, c.Now)
 	ss := st.stars

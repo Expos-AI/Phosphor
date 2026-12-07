@@ -46,6 +46,7 @@ type Renderer struct {
 	images   imageCache
 	gifKey   string
 	gif      *gifAnim
+	gifErr   string // why gifKey's file could not be loaded
 	gifStart time.Time
 	video    *videoStream
 	videoKey string
@@ -122,12 +123,17 @@ func (r *Renderer) background(dst *image.RGBA, t *Theme, c Context) {
 		}
 		key := fmt.Sprintf("%s|%d|%d|%d|%s", path, st.ModTime().UnixNano(), w, h, b.Fit)
 		if key != r.gifKey {
+			// The key is kept on failure too: a file that can't be loaded
+			// is not read and decoded again for every frame.
 			a, err := loadGIF(path, w, h, b.Fit)
+			r.gif, r.gifKey, r.gifStart, r.gifErr = a, key, time.Now(), ""
 			if err != nil {
-				r.setErr("background GIF: " + err.Error())
-				return
+				r.gif, r.gifErr = nil, err.Error()
 			}
-			r.gif, r.gifKey, r.gifStart = a, key, time.Now()
+		}
+		if r.gif == nil {
+			r.setErr("background GIF: " + r.gifErr)
+			return
 		}
 		img = r.gif.at(c.Now.Sub(r.gifStart))
 	case "video":

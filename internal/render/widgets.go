@@ -18,6 +18,18 @@ func (r *Renderer) Render(t *Theme, w, h int, c Context) *image.RGBA {
 	return dst
 }
 
+// Scratch layers stay allocated between frames, one set per widget, so their
+// total is what a theme costs in memory. A crafted theme (hundreds of
+// full-screen glowing gradients, or of screen-high texts) could ask for
+// gigabytes or for minutes per frame, with the renderer locked meanwhile.
+// Past these budgets the remaining widgets are skipped. The busiest preset
+// uses 11 canvases' worth of layers and draws in milliseconds.
+const (
+	frameBudgetMin      = 96 << 20
+	frameBudgetCanvases = 48 // x the canvas's own size
+	frameTimeBudget     = 5 * time.Second
+)
+
 // RenderTo draws theme t onto dst (its bounds set the size), overwriting it.
 // The panel's render loop uses it with a buffer it keeps, so steady-state
 // drawing doesn't allocate a new canvas every frame.
@@ -33,6 +45,7 @@ func (r *Renderer) RenderTo(dst *image.RGBA, t *Theme, c Context) {
 		r.arenaTheme, r.arenaW, r.arenaH = t.Name, w, h
 	}
 	r.ar.reset()
+	r.faces.maxPx = 2 * float64(max(w, h)) // no real text is taller than the screen
 	r.lastErr = ""
 	r.busy = false
 	if !c.NoSmooth {
@@ -50,6 +63,7 @@ func (r *Renderer) RenderTo(dst *image.RGBA, t *Theme, c Context) {
 	}
 	usedHist := r.usedHist
 	clear(usedHist)
+	budget, start := max(frameBudgetMin, frameBudgetCanvases*len(dst.Pix)), time.Now()
 	for i := range t.Widgets {
 		wd := &t.Widgets[i]
 		if wd.Hidden {
@@ -57,6 +71,10 @@ func (r *Renderer) RenderTo(dst *image.RGBA, t *Theme, c Context) {
 		}
 		if wd.Kind == "graph" {
 			usedHist[wd.Sensor] = true
+		}
+		if r.ar.used > budget || time.Since(start) > frameTimeBudget {
+			r.setErr("this theme is too heavy to draw; some widgets are left out")
+			continue
 		}
 		g := lay.place(r, wd, c)
 		if wd.Glow > 0 {
@@ -138,7 +156,7 @@ func (r *Renderer) drawWidget(dst *image.RGBA, t *Theme, wd *Widget, g geom, c C
 		if g.w > 0 && g.h > 0 {
 			rect = rectOf(g.x, g.y, g.w, g.h)
 		}
-		scanlines(dst, rect, ParseColor(wd.Color, color.NRGBA{0, 0, 0, 70}), int(math.Max(2, wd.Thickness*g.s)))
+		scanlines(dst, rect, ParseColor(wd.Color, color.NRGBA{0, 0, 0, 70}), int(clampTo(wd.Thickness*g.s, 2, 1<<20)))
 	case "brackets":
 		r.drawBrackets(p, wd, g, c)
 	case "rain":
@@ -209,6 +227,11 @@ func (r *Renderer) drawText(dst *image.RGBA, wd *Widget, g geom, text string, c 
 	if len(wd.Gradient) > 0 {
 		x0 := int(x>>6) - 1
 		rect := image.Rect(x0, int((base-m.Ascent)>>6)-1, x0+int(adv>>6)+3, int((base+m.Descent)>>6)+2)
+		// A long line in a huge font is far wider than the screen; the
+		// gradient and its mask only need the part near it. (dst may be a
+		// glow layer, so the limit comes from the canvas.)
+		m := max(dst.Rect.Max.X, dst.Rect.Max.Y, r.arenaW, r.arenaH)
+		rect = rect.Intersect(image.Rect(-m/2, -m/2, m+m/2, m+m/2))
 		if gs := r.gradSrc(wd, rect, 0, c); gs != nil {
 			// font.Drawer samples Src from its origin, so render the glyphs
 			// as a mask and paint the gradient through it.
@@ -224,10 +247,11 @@ func (r *Renderer) drawText(dst *image.RGBA, wd *Widget, g geom, text string, c 
 
 func fraction(wd *Widget, v float64) float64 {
 	span := wd.Max - wd.Min
-	if span == 0 {
+	f := (v - wd.Min) / span
+	if span == 0 || f != f { // NaN (a broken reading) must not become a loop count
 		return 0
 	}
-	return math.Max(0, math.Min(1, (v-wd.Min)/span))
+	return math.Max(0, math.Min(1, f))
 }
 
 func gaugeColor(wd *Widget, v float64) color.NRGBA {
@@ -277,7 +301,7 @@ func (r *Renderer) drawBar(p *painter, wd *Widget, g geom, c Context) {
 			p.fill(r.alertColor(wd, v, c.Now))
 		}
 	}
-	if n := wd.Segments; n > 1 {
+	if n := min(wd.Segments, maxSegments); n > 1 {
 		gap := wd.Gap * g.s
 		if wd.Gap == 0 {
 			gap = 3 * g.s
@@ -358,7 +382,7 @@ func (r *Renderer) drawRing(p *painter, wd *Widget, g geom, c Context) {
 			p.fill(r.alertColor(wd, v, c.Now))
 		}
 	}
-	if n := wd.Segments; n > 1 {
+	if n := min(wd.Segments, maxSegments); n > 1 {
 		gap := wd.Gap
 		if gap == 0 {
 			gap = 2.5
@@ -540,6 +564,7 @@ func (r *Renderer) Boxes(t *Theme, c Context) []Box {
 	if c.Now.IsZero() {
 		c.Now = time.Now()
 	}
+	r.faces.maxPx = 0 // design units here, not this renderer's last canvas
 	var out []Box
 	for i := range t.Widgets {
 		wd := &t.Widgets[i]
@@ -570,8 +595,8 @@ type layout struct {
 }
 
 func newLayout(t *Theme, w, h int, c Context) layout {
-	l := layout{sx: float64(w) / float64(t.Width), sy: float64(h) / float64(t.Height),
-		w: float64(w), h: float64(h), tw: float64(t.Width), th: float64(t.Height)}
+	tw, th := float64(max(t.Width, 1)), float64(max(t.Height, 1)) // a theme that skipped Normalize
+	l := layout{sx: float64(w) / tw, sy: float64(h) / th, w: float64(w), h: float64(h), tw: tw, th: th}
 	l.s = math.Min(l.sx, l.sy)
 	if c.Raw {
 		return l
@@ -601,14 +626,33 @@ func (l layout) fullLayer(wd *Widget) bool {
 
 func (l layout) place(r *Renderer, wd *Widget, c Context) geom {
 	if l.fullLayer(wd) {
-		return geom{x: wd.X * l.sx, y: wd.Y * l.sy, w: wd.W * l.sx, h: wd.H * l.sy, s: l.s}
+		return l.bound(geom{x: wd.X * l.sx, y: wd.Y * l.sy, w: wd.W * l.sx, h: wd.H * l.sy, s: l.s})
 	}
 	g := l.base(wd)
 	if l.k > 0 && l.k < 1 {
 		cx, cy := l.w/2, l.h/2
 		g = geom{x: cx + (g.x-cx)*l.k, y: cy + (g.y-cy)*l.k, w: g.w * l.k, h: g.h * l.k, s: g.s * l.k}
 	}
+	return l.bound(g)
+}
+
+// bound keeps a scaled widget within sight of the canvas. Gradient sources
+// and scaled images are allocated at the widget's size, so a theme designed
+// at 64x64 with a 4096-wide widget would otherwise ask a 1920-wide screen
+// for a 120000-pixel layer. No real widget is twice as large as the screen.
+func (l layout) bound(g geom) geom {
+	far := 8 * math.Max(l.w, l.h)
+	g.x, g.y = clampTo(g.x, -far, far), clampTo(g.y, -far, far)
+	g.w, g.h = clampTo(g.w, -2*l.w, 2*l.w), clampTo(g.h, -2*l.h, 2*l.h)
 	return g
+}
+
+// clampTo limits v to lo..hi; NaN becomes lo.
+func clampTo(v, lo, hi float64) float64 {
+	if !(v > lo) {
+		return lo
+	}
+	return math.Min(v, hi)
 }
 
 func (l layout) base(wd *Widget) geom {

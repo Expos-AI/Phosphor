@@ -141,6 +141,7 @@ var phosphorStops = []string{"#ff2a6d", "#ff7a00", "#ffd166", "#39ff9c"}
 func (r *Renderer) Splash(w, h int, p float64, version string) *image.RGBA {
 	r.mu.Lock() // its text uses this renderer's font faces and arena
 	defer r.mu.Unlock()
+	r.faces.maxPx = 0 // the last frame's canvas may have been smaller
 	dst := image.NewRGBA(image.Rect(0, 0, w, h))
 	fillSolid(dst, color.NRGBA{4, 3, 8, 255})
 	s := math.Min(float64(w), float64(h)) / 480

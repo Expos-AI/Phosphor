@@ -153,11 +153,30 @@ func (f *Fonts) Names() []string {
 // font returns the parsed font for name, falling back to the default.
 func (f *Fonts) font(name string) *opentype.Font {
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	if ft := f.loadLocked(name); ft != nil {
+	ft, ok := f.parsed[name]
+	path := f.files[name]
+	def := f.parsed[DefaultFont]
+	f.mu.Unlock()
+	if ok {
 		return ft
 	}
-	return f.parsed[DefaultFont]
+	if path == "" {
+		return def
+	}
+	// Read and parse without the lock: a big .ttc takes a while, and every
+	// renderer shares this Fonts. Two renderers may parse the same file at
+	// once; the first result is kept.
+	ft = parseFontFile(path)
+	if ft == nil {
+		return def
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if first, ok := f.parsed[name]; ok {
+		return first
+	}
+	f.parsed[name] = ft
+	return ft
 }
 
 // faceCache holds font faces for one Renderer. It is not safe for concurrent
@@ -165,12 +184,27 @@ func (f *Fonts) font(name string) *opentype.Font {
 type faceCache struct {
 	fonts *Fonts
 	faces map[faceKey]font.Face
+	area  float64 // sum of size² over faces, see faceBudget
+	maxPx float64 // largest size handed out (0 = maxFacePx); set per frame
 }
+
+// A face keeps a rasterizer and a mask as large as its biggest glyph, about
+// 5 bytes per size² pixel. maxFacePx bounds one face (the largest preset text
+// is 150 design units, 1250 px on a 4K screen); faceBudget bounds the cache,
+// so a theme with a hundred huge sizes can't hold a hundred huge buffers.
+const (
+	maxFacePx  = 2048
+	faceBudget = 16 << 20 // size² pixels, ~80 MB of glyph buffers at worst
+)
 
 // face returns a cached face for name at size px, falling back to the default.
 func (fc *faceCache) face(name string, size float64) font.Face {
-	if size < 4 {
+	if !(size >= 4) { // also NaN
 		size = 4
+	}
+	size = min(size, maxFacePx)
+	if fc.maxPx >= 4 {
+		size = min(size, fc.maxPx)
 	}
 	k := faceKey{name, size}
 	if face, ok := fc.faces[k]; ok {
@@ -180,21 +214,15 @@ func (fc *faceCache) face(name string, size float64) font.Face {
 	if err != nil {
 		face, _ = opentype.NewFace(fc.fonts.font(DefaultFont), &opentype.FaceOptions{Size: size, DPI: 72})
 	}
-	if fc.faces == nil || len(fc.faces) > 256 {
-		fc.faces = map[faceKey]font.Face{}
+	if fc.faces == nil || len(fc.faces) > 256 || fc.area+size*size > faceBudget {
+		fc.faces, fc.area = map[faceKey]font.Face{}, 0
 	}
 	fc.faces[k] = face
+	fc.area += size * size
 	return face
 }
 
-func (f *Fonts) loadLocked(name string) *opentype.Font {
-	if ft, ok := f.parsed[name]; ok {
-		return ft
-	}
-	p, ok := f.files[name]
-	if !ok {
-		return nil
-	}
+func parseFontFile(p string) *opentype.Font {
 	data, err := os.ReadFile(p)
 	if err != nil {
 		return nil
@@ -206,9 +234,6 @@ func (f *Fonts) loadLocked(name string) *opentype.Font {
 		}
 	} else {
 		ft, _ = opentype.Parse(data)
-	}
-	if ft != nil {
-		f.parsed[name] = ft
 	}
 	return ft
 }
