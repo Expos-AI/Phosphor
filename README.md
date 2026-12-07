@@ -99,13 +99,14 @@ Notes:
 
 ### More than one screen
 
-One Phosphor drives one screen. For a second screen, start another Phosphor for it with `-device VID:PID` (as admin, like the first):
+One Phosphor window drives all your screens. When a second supported screen is plugged in, the sidebar shows **+ Add** for it under **Screens**; click it and the screen starts streaming. Click a screen in that list to switch what the window shows: the preview, themes, theme editor, Display options and Settings are per screen, so each one has its own theme, orientation and brightness. The **×** next to an extra screen stops driving it (its themes and settings are kept, so it can be added back).
 
-```powershell
-Start-Process .\Phosphor.exe -ArgumentList '-device 345F:9132' -Verb RunAs
-```
+- Sensors, the tray icon and Start with Windows are shared. Pause and Reconnect in the tray menu apply to every screen.
+- An extra screen keeps its settings and themes in `%APPDATA%\Phosphor-VVVV-PPPP` (for example `Phosphor-345F-9132`).
+- MS9132 screens are never taken automatically, because the same chip is in plain USB-to-HDMI adapters; they only run once you add them.
+- Two screens with the same USB ID aren't supported yet.
 
-That instance has its own settings and themes (`%APPDATA%\Phosphor-345F-9132`), its own tray icon and its own Start with Windows entry; turn that on in both windows. The main instance leaves MS9132 screens alone. Two screens with the same USB ID aren't supported yet.
+Earlier builds needed a second Phosphor per extra screen, started with `-device VID:PID`. A screen set up that way is picked up by the main window the first time it starts, with its themes and settings, and its separate Start with Windows entry is removed. `-device` still works if you prefer a separate instance; while one runs, the main window waits for it to exit before driving that screen.
 
 ## Troubleshooting
 

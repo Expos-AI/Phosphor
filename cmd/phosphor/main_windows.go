@@ -28,7 +28,7 @@ import (
 
 func main() {
 	tray := flag.Bool("tray", false, "start in the notification area")
-	device := flag.String("device", "", "drive only this screen (VID:PID, e.g. 345F:9132); run one instance per extra screen")
+	device := flag.String("device", "", "run a separate instance for only this screen (VID:PID, e.g. 345F:9132); normally extra screens are added in the window instead")
 	flag.Parse()
 
 	// An instance started for one screen gets its own settings, themes,
@@ -94,15 +94,27 @@ func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	backend := panel.Select(panel.NewBackend(), devVID, devPID)
+	// The main screen is the first supported one that isn't opt-in and that
+	// no extra screen drives; mgr runs the extra ones (none with -device).
+	raw := panel.NewBackend()
+	mgr := &screenManager{raw: raw}
+	backend := panel.SelectFunc(raw, func(m *panel.Model) bool {
+		if devVID != 0 {
+			return m.VID == devVID && m.PID == devPID
+		}
+		return !m.OptIn && !mgr.claimed(m)
+	})
 	var a *app.App
 	// Every instance shares the main one's sensor download.
 	setup := &sensorSetup{dir: filepath.Join(os.Getenv("APPDATA"), "Phosphor", "lhm"), setLHMDir: func(d string) {
 		if a != nil {
 			_, _ = a.UpdateConfig(func(c *app.Config) { c.LHMPath = d })
 		}
+		mgr.each(func(x *app.App, _ *panel.Link) {
+			_, _ = x.UpdateConfig(func(c *app.Config) { c.LHMPath = d })
+		})
 	}}
-	plat := winPlatform{backend: backend, auto: &autostartCache{}, setup: setup}
+	plat := winPlatform{backend: backend, auto: &autostartCache{}, setup: setup, conflicts: &conflictCache{}}
 	link := panel.NewLink(backend, panel.Options{})
 
 	lhmHint := func() string {
@@ -122,7 +134,13 @@ func main() {
 		if p, _, ok := link.Profile(); ok && p.Vendor != "" {
 			vendor = p.Vendor
 		}
-		return vendor != "NZXT" && vendor != "Corsair"
+		ok := vendor != "NZXT" && vendor != "Corsair"
+		mgr.each(func(_ *app.App, l *panel.Link) {
+			if p, _, connected := l.Profile(); connected && (p.Vendor == "NZXT" || p.Vendor == "Corsair") {
+				ok = false
+			}
+		})
+		return ok
 	}
 	setup.restart = lhm.Restart
 	setup.pause = lhm.SetPaused
@@ -181,6 +199,25 @@ func main() {
 			f()
 		}()
 	}
+	if suffix == "" {
+		// Before the main link starts, so it never grabs a screen that
+		// belongs to an extra one.
+		mgr.ctx, mgr.hub, mgr.fonts, mgr.auto, mgr.setup, mgr.goSafe = ctx, hub, fonts, plat.auto, setup, safeGo
+		mgr.main, mgr.mainLink, mgr.srv = a, link, srv
+		srv.Screens = mgr
+		mgr.load()
+	}
+	// The tray and power events below apply to every screen.
+	links := func() []*panel.Link {
+		all := []*panel.Link{link}
+		mgr.each(func(_ *app.App, l *panel.Link) { all = append(all, l) })
+		return all
+	}
+	apps := func() []*app.App {
+		all := []*app.App{a}
+		mgr.each(func(x *app.App, _ *panel.Link) { all = append(all, x) })
+		return all
+	}
 	safeGo("sensors", func() { hub.Run(ctx) })
 	safeGo("panel link", func() { link.Run(ctx) })
 	safeGo("render loop", func() { a.Run(ctx) })
@@ -207,25 +244,42 @@ func main() {
 	t.OnOpen = win.open
 	t.OnSuspend = func() {
 		logx.Info("system is going to sleep; blanking the screen")
-		a.BlankForSleep(1200 * time.Millisecond)
+		var wg sync.WaitGroup
+		for _, x := range apps() {
+			wg.Add(1)
+			go func() { defer wg.Done(); x.BlankForSleep(1200 * time.Millisecond) }()
+		}
+		wg.Wait()
 	}
 	t.OnResume = func() {
 		logx.Info("system resumed from sleep; reconnecting the panel")
-		a.Resumed()
-		a.SetDisplayOff(false)
+		for _, x := range apps() {
+			x.Resumed()
+			x.SetDisplayOff(false)
+		}
 		time.Sleep(2 * time.Second)
-		link.Kick()
+		for _, l := range links() {
+			l.Kick()
+		}
 	}
-	t.OnDisplay = func(on bool) { a.SetDisplayOff(!on) }
+	t.OnDisplay = func(on bool) {
+		for _, x := range apps() {
+			x.SetDisplayOff(!on)
+		}
+	}
 	t.OnLock = func(locked bool) {
 		logx.Debug("session %s", map[bool]string{true: "locked", false: "unlocked"}[locked])
-		a.SetLocked(locked)
+		for _, x := range apps() {
+			x.SetLocked(locked)
+		}
 	}
 	t.OnDevice = func(path string, removed bool) {
-		if removed {
-			link.DeviceRemoved(path)
-		} else {
-			link.Nudge() // a device arrived: look for the screen now
+		for _, l := range links() {
+			if removed {
+				l.DeviceRemoved(path)
+			} else {
+				l.Nudge() // a device arrived: look for the screen now
+			}
 		}
 	}
 	t.OnExit = quit
@@ -236,8 +290,17 @@ func main() {
 				return "Resume screen"
 			}
 			return "Pause screen"
-		}, onClick: func() { link.SetPaused(link.Status().State != panel.StatePaused) }},
-		{label: func() string { return "Reconnect panel" }, onClick: link.Kick},
+		}, onClick: func() {
+			pause := link.Status().State != panel.StatePaused
+			for _, l := range links() {
+				l.SetPaused(pause)
+			}
+		}},
+		{label: func() string { return "Reconnect panel" }, onClick: func() {
+			for _, l := range links() {
+				l.Kick()
+			}
+		}},
 		{},
 		{label: func() string { return "Exit" }, onClick: quit},
 	}

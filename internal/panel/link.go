@@ -63,27 +63,31 @@ type Transport interface {
 }
 
 // Select limits a backend to one device (vid/pid non-zero), or, with vid 0,
-// to every device that isn't opt-in. Each Phosphor instance drives one
-// screen; a second instance is started per extra screen with -device.
-func Select(b Backend, vid, pid uint16) Backend { return selectBackend{b, vid, pid} }
+// to every device that isn't opt-in.
+func Select(b Backend, vid, pid uint16) Backend {
+	return SelectFunc(b, func(m *Model) bool {
+		if vid != 0 {
+			return m.VID == vid && m.PID == pid
+		}
+		return !m.OptIn
+	})
+}
+
+// SelectFunc limits a backend to the models keep accepts. One Link drives
+// one screen, so an app driving several gives each Link its own selection.
+// keep is called on every Find and may change its answer over time.
+func SelectFunc(b Backend, keep func(*Model) bool) Backend { return selectBackend{b, keep} }
 
 type selectBackend struct {
 	Backend
-	vid, pid uint16
+	keep func(*Model) bool
 }
 
 func (s selectBackend) Find() ([]DeviceRef, error) {
 	refs, err := s.Backend.Find()
 	out := refs[:0:0]
 	for _, r := range refs {
-		if r.Model == nil {
-			continue
-		}
-		if s.vid != 0 {
-			if r.Model.VID == s.vid && r.Model.PID == s.pid {
-				out = append(out, r)
-			}
-		} else if !r.Model.OptIn {
+		if r.Model != nil && s.keep(r.Model) {
 			out = append(out, r)
 		}
 	}

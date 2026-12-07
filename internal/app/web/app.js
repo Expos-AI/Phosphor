@@ -3,13 +3,17 @@
 const qs = new URLSearchParams(location.search);
 if (qs.get('t')) { sessionStorage.setItem('fp_t', qs.get('t')); history.replaceState(null, '', '/'); }
 const TOKEN = sessionStorage.getItem('fp_t') || '';
+// Which screen the window is showing: 'main' or an extra screen's USB id.
+// Every API call carries it, so each screen has its own settings and themes.
+let SCREEN = sessionStorage.getItem('fp_sc') || 'main';
+const auth = () => `t=${TOKEN}&sc=${encodeURIComponent(SCREEN)}`;
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const enc = encodeURIComponent;
 
 async function api(path, opts = {}) {
-  const headers = { 'X-Token': TOKEN, ...(opts.headers || {}) };
+  const headers = { 'X-Token': TOKEN, 'X-Screen': SCREEN, ...(opts.headers || {}) };
   let body = opts.body;
   if (body && !(body instanceof FormData) && typeof body !== 'string') { body = JSON.stringify(body); headers['Content-Type'] = 'application/json'; }
   const r = await fetch('/api/' + path, { method: opts.method || 'GET', headers, body });
@@ -18,7 +22,7 @@ async function api(path, opts = {}) {
   if (!r.ok) throw new Error((data && data.error) || r.statusText);
   return data;
 }
-const img = (path, extra = '') => `/api/${path}?t=${TOKEN}${extra}&_=${Date.now()}`;
+const img = (path, extra = '') => `/api/${path}?${auth()}${extra}&_=${Date.now()}`;
 
 let toastTimer;
 function toast(msg, err = false) {
@@ -56,7 +60,12 @@ function brand() { return (S.screen && S.screen.connected ? S.screen.vendor : S.
 const STATE_TEXT = { streaming: 'Streaming', searching: 'Looking for the screen…', connecting: 'Connecting…', recovering: 'Recovering…', paused: 'Paused' };
 async function pollState() {
   try {
-    S = await api('state');
+    const asked = SCREEN;
+    const st = await api('state');
+    if (asked !== SCREEN) return; // the screen was switched meanwhile
+    S = st;
+    if (S.display && S.display !== SCREEN) setScreen(S.display); // that screen is gone
+    renderScreens();
     renderStatus();
     renderBanners();
     renderDisplayControls();
@@ -69,6 +78,52 @@ async function pollState() {
     $('#sideStatus .dot').className = 'dot bad';
   }
 }
+
+// ---------- screens ----------
+function setScreen(id) { SCREEN = id; sessionStorage.setItem('fp_sc', id); }
+async function switchScreen(id) {
+  if (id === SCREEN) return;
+  setScreen(id);
+  galleryKey = ''; thumbStamp = Date.now(); edName = null; screensKey = '';
+  await pollState();
+  showTab(currentTab);
+}
+let screensKey = '';
+function renderScreens() {
+  const ds = S.displays || [], cs = S.candidates || [];
+  const box = $('#screens');
+  box.hidden = ds.length < 2 && !cs.length;
+  const key = JSON.stringify([ds, cs, SCREEN]);
+  if (box.hidden || key === screensKey) return;
+  screensKey = key;
+  box.innerHTML = '<h3>Screens</h3>' + ds.map(d => `
+    <div class="screen ${d.id === SCREEN ? 'active' : ''}">
+      <button class="pick" data-id="${esc(d.id)}" title="${esc(d.name)}${d.size ? ' · ' + esc(d.size) : ''} · ${esc(STATE_TEXT[d.state] || d.state)}">
+        <span class="dot ${d.state === 'streaming' ? 'ok' : d.state === 'recovering' ? 'bad' : 'warn'}"></span>
+        <span class="name">${esc(d.name)}<small>${esc(d.size || STATE_TEXT[d.state] || d.state)}</small></span>
+      </button>
+      ${d.id === 'main' ? '' : `<button class="rm" data-rm="${esc(d.id)}" data-name="${esc(d.name)}" title="Stop driving this screen (its settings and themes are kept)">×</button>`}
+    </div>`).join('') + cs.map(c => `
+    <button class="add" data-add="${esc(c.id)}" title="${esc(c.name)} (${esc(c.id)}) is plugged in. Add it to drive it from this window, with its own themes and settings.">+ Add ${esc(c.name)}</button>`).join('');
+}
+$('#screens').addEventListener('click', async e => {
+  const b = e.target.closest('button'); if (!b) return;
+  try {
+    if (b.dataset.id) return await switchScreen(b.dataset.id);
+    if (b.dataset.add) {
+      b.disabled = true;
+      await api('displays/add?id=' + enc(b.dataset.add), { method: 'POST' });
+      toast('Screen added');
+      return await switchScreen(b.dataset.add);
+    }
+    if (b.dataset.rm) {
+      if (!confirm(`Stop driving ${b.dataset.name}? Its settings and themes are kept, and you can add it again.`)) return;
+      await api('displays/remove?id=' + enc(b.dataset.rm), { method: 'POST' });
+      if (b.dataset.rm === SCREEN) return await switchScreen('main');
+      screensKey = ''; await pollState();
+    }
+  } catch (err) { b.disabled = false; fail(err); }
+});
 
 async function runSetup() {
   try { await api('sensors/setup', { method: 'POST' }); toast('Downloading sensor support…'); } catch (e) { fail(e); }
@@ -121,7 +176,7 @@ function renderShape() {
 }
 $('#copyLog').onclick = async () => {
   try {
-    const r = await fetch('/api/support-log', { headers: { 'X-Token': TOKEN } });
+    const r = await fetch('/api/support-log', { headers: { 'X-Token': TOKEN, 'X-Screen': SCREEN } });
     const text = await r.text();
     try { await navigator.clipboard.writeText(text); }
     catch (e) { const ta = document.createElement('textarea'); ta.value = text; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove(); }
@@ -224,7 +279,7 @@ function renderGallery() {
   $('#gallery').innerHTML = order.map(fam => `<div class="gal-group">${esc(fam)}</div>` + groups.get(fam).map(n => `
     <div class="thumb ${n === S.config.activeTheme ? 'active' : ''}" data-name="${esc(n)}" title="Click to show · double-click to edit">
       ${n === S.shown && S.config.carousel ? '<span class="badge">ON SCREEN</span>' : ''}<span class="live">LIVE</span>
-      <img loading="lazy" src="/api/themes/${enc(n)}/thumb.jpg?t=${TOKEN}&s=240&ar=${ar}&v=${thumbStamp}">
+      <img loading="lazy" src="/api/themes/${enc(n)}/thumb.jpg?${auth()}&s=240&ar=${ar}&v=${thumbStamp}">
       <div>${esc(n.includes(' - ') ? n.split(' - ').slice(1).join(' - ') : n)}</div></div>`).join('')).join('');
 }
 const SHOWCASE = ['Hyperdrive', 'Reactor Core'];
@@ -241,7 +296,7 @@ $('#gallery').addEventListener('mouseover', e => {
     const next = new Image();
     next.onload = () => { if (t.dataset.live) img.src = next.src; };
     const sc = S.screen || { width: 480, height: 480 };
-    next.src = `/api/themes/${enc(name)}/thumb.jpg?t=${TOKEN}&s=240&ar=${(sc.height / sc.width).toFixed(3)}&_=${Date.now()}`;
+    next.src = `/api/themes/${enc(name)}/thumb.jpg?${auth()}&s=240&ar=${(sc.height / sc.width).toFixed(3)}&_=${Date.now()}`;
   };
   tick(); hoverTimer = setInterval(tick, 120);
 });
@@ -328,7 +383,7 @@ setInterval(refreshDiag, 3000);
 $('#diagRefresh').onclick = refreshDiag;
 $('#diagExport').onclick = () => {
   const a = document.createElement('a');
-  a.href = `/api/diagnostics.txt?t=${TOKEN}`; a.download = 'phosphor-diagnostics.txt';
+  a.href = `/api/diagnostics.txt?${auth()}`; a.download = 'phosphor-diagnostics.txt';
   document.body.appendChild(a); a.click(); a.remove();
 };
 
@@ -412,7 +467,7 @@ setInterval(() => {
   if (currentTab !== 'editor' || !T || dragging || document.hidden) return;
   const next = new Image();
   next.onload = () => { if (!dragging) $('#edImg').src = next.src; };
-  next.src = `/api/themes/${enc(edName)}/edit.jpg?t=${TOKEN}&_=${Date.now()}`;
+  next.src = `/api/themes/${enc(edName)}/edit.jpg?${auth()}&_=${Date.now()}`;
 }, 200);
 
 let editTimer;
@@ -421,7 +476,7 @@ function refreshEdit() {
   if (!T) return;
   const im = $('#edImg');
   im.onload = im.onerror = null;
-  im.src = `/api/themes/${enc(edName)}/edit.jpg?t=${TOKEN}&_=${Date.now()}`;
+  im.src = `/api/themes/${enc(edName)}/edit.jpg?${auth()}&_=${Date.now()}`;
   api(`themes/${enc(edName)}/boxes`).then(d => { boxes = d.boxes || []; drawBoxes(); }).catch(() => {});
   editTimer = setTimeout(() => { if (currentTab === 'editor' && !dragging) refreshEdit(); else editTimer = setTimeout(refreshEdit, 1000); }, 1000);
 }
@@ -560,7 +615,7 @@ $('#edRename').onclick = async () => {
   const n = prompt('New name:', edName); if (!n || n === edName) return;
   try { await api(`themes/${enc(edName)}/rename?to=${enc(n)}`, { method: 'POST' }); edName = n; await pollState(); editorOpen(); } catch (e) { fail(e); }
 };
-$('#edExport').onclick = () => { location.href = `/api/themes/${enc(edName)}/export?t=${TOKEN}`; };
+$('#edExport').onclick = () => { location.href = `/api/themes/${enc(edName)}/export?${auth()}`; };
 $('#edDelete').onclick = async () => {
   if (!confirm(`Delete theme "${edName}"? This can't be undone.`)) return;
   try { await api('themes/' + enc(edName), { method: 'DELETE' }); edName = null; await pollState(); editorOpen(); } catch (e) { fail(e); }

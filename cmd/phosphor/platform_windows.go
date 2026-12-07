@@ -29,13 +29,15 @@ var (
 
 // conflictCache remembers which vendor programs matter for the screens
 // that are plugged in (TRCC for Thermalright, CAM for NZXT, iCUE for Corsair).
-var conflictCache struct {
+// Each driven screen has its own, since each sees only its own device.
+type conflictCache struct {
 	sync.Mutex
 	at    time.Time
 	names []string
 }
 
 func (w winPlatform) conflicting() []string {
+	conflictCache := w.conflicts
 	conflictCache.Lock()
 	defer conflictCache.Unlock()
 	if time.Since(conflictCache.at) < 5*time.Second && conflictCache.names != nil {
@@ -64,9 +66,10 @@ func (w winPlatform) conflicting() []string {
 }
 
 type winPlatform struct {
-	backend panel.Backend
-	auto    *autostartCache
-	setup   *sensorSetup
+	backend   panel.Backend
+	auto      *autostartCache
+	setup     *sensorSetup
+	conflicts *conflictCache
 }
 
 func (w winPlatform) StartSensorSetup() error { return w.setup.StartSensorSetup() }

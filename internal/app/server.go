@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Expos-AI/phosphor/internal/logx"
@@ -34,13 +35,19 @@ var webFS embed.FS
 // call must carry the per-run token, so other programs and web pages can't
 // drive it.
 type Server struct {
-	App   *App
+	App   *App // the main screen
 	Token string
 	URL   string
 	ln    net.Listener
 
 	// OnShow is called when a second Phosphor launch asks to show the UI.
 	OnShow func()
+
+	// Screens adds and removes extra screens (nil: one screen only).
+	Screens ScreenManager
+
+	mu    sync.Mutex
+	extra []display // screens driven besides the main one
 }
 
 func NewServer(a *App, port int) (*Server, error) {
@@ -134,10 +141,29 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 	}
 	path := strings.TrimPrefix(r.URL.Path, "/api/")
 	parts := strings.Split(path, "/")
-	a := s.App
+	a, id := s.pick(r)
 	switch {
 	case path == "state":
-		s.state(w)
+		s.state(w, a, id)
+	case (path == "displays/add" || path == "displays/remove") && r.Method == http.MethodPost:
+		if s.Screens == nil {
+			httpErr(w, 400, fmt.Errorf("this build drives one screen"))
+			return
+		}
+		target := r.URL.Query().Get("id")
+		var err error
+		if path == "displays/add" {
+			logx.Info("user: add screen %s", target)
+			err = s.Screens.Add(target)
+		} else {
+			logx.Info("user: remove screen %s", target)
+			err = s.Screens.Remove(target)
+		}
+		if err != nil {
+			httpErr(w, 400, err)
+			return
+		}
+		writeJSON(w, "ok")
 	case path == "show":
 		if s.OnShow != nil {
 			s.OnShow()
@@ -161,7 +187,12 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 			httpErr(w, 400, err)
 			return
 		}
-		nc, err := a.UpdateConfig(func(old *Config) { *old = c })
+		nc, err := a.UpdateConfig(func(old *Config) {
+			// The screen list changes through displays/add and /remove only;
+			// a settings save from a stale page must not undo that.
+			c.ExtraScreens, c.ExtraScreensAdopted = old.ExtraScreens, old.ExtraScreensAdopted
+			*old = c
+		})
 		if err != nil {
 			httpErr(w, 500, err)
 			return
@@ -227,7 +258,7 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, a.Plat.Autostart())
 	case path == "crash/dismiss" && r.Method == http.MethodPost:
-		a.DismissCrash()
+		s.App.DismissCrash()
 		writeJSON(w, true)
 	case path == "diagnostics" && r.Method == http.MethodGet:
 		writeJSON(w, a.Diagnose())
@@ -254,7 +285,7 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 		_ = a.Plat.OpenPath(target)
 		writeJSON(w, "ok")
 	case parts[0] == "themes":
-		s.themes(w, r, parts[1:])
+		s.themes(w, r, a, parts[1:])
 	default:
 		httpErr(w, 404, fmt.Errorf("unknown endpoint"))
 	}
@@ -274,8 +305,7 @@ func restartPresent(a *App) (string, error) {
 	return "", fmt.Errorf("repairing the USB device is only available on Windows")
 }
 
-func (s *Server) state(w http.ResponseWriter) {
-	a := s.App
+func (s *Server) state(w http.ResponseWriter, a *App, id string) {
 	writeJSON(w, map[string]any{
 		"version":    Version,
 		"panel":      a.Link.Status(),
@@ -293,7 +323,10 @@ func (s *Server) state(w http.ResponseWriter) {
 		"setup":      setupStatus(a),
 		"dataDir":    a.DataDir,
 		"screen":     screenInfo(a),
-		"crashed":    a.LastCrash() != "",
+		"crashed":    s.App.LastCrash() != "",
+		"display":    id,
+		"displays":   s.displayList(),
+		"candidates": s.candidates(),
 		"brands":     panel.Brands,
 		"screens":    panel.ScreenChoices,
 	})
@@ -312,8 +345,7 @@ var lhmLocation = func(string) string { return "" }
 // SetLHMLocator installs the platform's DLL finder.
 func SetLHMLocator(f func(string) string) { lhmLocation = f }
 
-func (s *Server) themes(w http.ResponseWriter, r *http.Request, parts []string) {
-	a := s.App
+func (s *Server) themes(w http.ResponseWriter, r *http.Request, a *App, parts []string) {
 	if len(parts) == 0 || parts[0] == "" {
 		switch r.Method {
 		case http.MethodGet:
@@ -334,7 +366,7 @@ func (s *Server) themes(w http.ResponseWriter, r *http.Request, parts []string) 
 		return
 	}
 	if parts[0] == "import" && r.Method == http.MethodPost {
-		name, err := s.importTheme(r)
+		name, err := s.importTheme(r, a)
 		if err != nil {
 			httpErr(w, 400, err)
 			return
@@ -408,7 +440,7 @@ func (s *Server) themes(w http.ResponseWriter, r *http.Request, parts []string) 
 		_, merr := a.RenderEdit(t)
 		writeJSON(w, map[string]any{"boxes": a.Boxes(t), "mediaError": merr})
 	case sub == "media" && r.Method == http.MethodPost:
-		fname, err := s.upload(r, t)
+		fname, err := s.upload(r, a, t)
 		if err != nil {
 			httpErr(w, 400, err)
 			return
@@ -433,7 +465,7 @@ func (s *Server) themes(w http.ResponseWriter, r *http.Request, parts []string) 
 var mediaExt = map[string]bool{".png": true, ".jpg": true, ".jpeg": true, ".gif": true, ".webp": true, ".bmp": false,
 	".mp4": true, ".mov": true, ".webm": true, ".mkv": true, ".avi": true}
 
-func (s *Server) upload(r *http.Request, t *render.Theme) (string, error) {
+func (s *Server) upload(r *http.Request, a *App, t *render.Theme) (string, error) {
 	r.Body = http.MaxBytesReader(nil, r.Body, maxImportFile+1<<20)
 	if err := r.ParseMultipartForm(8 << 20); err != nil {
 		return "", err
@@ -469,7 +501,7 @@ func (s *Server) upload(r *http.Request, t *render.Theme) (string, error) {
 		return "", err
 	}
 	logx.Info("media uploaded to %s: %s", t.Name, fname)
-	s.App.Wake()
+	a.Wake()
 	return fname, nil
 }
 
@@ -587,7 +619,7 @@ func readThemeZip(ra io.ReaderAt, size int64) (map[string][]byte, error) {
 	return files, nil
 }
 
-func (s *Server) importTheme(r *http.Request) (string, error) {
+func (s *Server) importTheme(r *http.Request, a *App) (string, error) {
 	r.Body = http.MaxBytesReader(nil, r.Body, maxImportZip+1<<20)
 	// Small memory limit: the upload spills to a temp file (removed by
 	// net/http when the request ends) instead of sitting in RAM.
@@ -617,12 +649,12 @@ func (s *Server) importTheme(r *http.Request) (string, error) {
 	}
 	base := name
 	for i := 2; ; i++ {
-		if _, exists := s.App.Theme(name); !exists {
+		if _, exists := a.Theme(name); !exists {
 			break
 		}
 		name = fmt.Sprintf("%s (%d)", base, i)
 	}
-	dir := filepath.Join(s.App.ThemesDir, name)
+	dir := filepath.Join(a.ThemesDir, name)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
@@ -634,7 +666,7 @@ func (s *Server) importTheme(r *http.Request) (string, error) {
 			return "", err
 		}
 	}
-	if err := s.App.SaveTheme(name, &theme); err != nil {
+	if err := a.SaveTheme(name, &theme); err != nil {
 		return "", err
 	}
 	logx.Info("theme imported: %s", name)

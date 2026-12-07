@@ -149,6 +149,17 @@ func TestSelectBackend(t *testing.T) {
 	if len(got) != 1 || got[0].Model.PID != 0x9132 {
 		t.Errorf("-device instance picked %v", got)
 	}
+	// The main screen's selection follows the extra screens as they are
+	// added: a claimed model disappears from its view at the next Find.
+	claimed := map[uint16]bool{}
+	mainSel := SelectFunc(be, func(m *Model) bool { return !m.OptIn && !claimed[m.PID] })
+	if got, _ = mainSel.Find(); len(got) != 1 {
+		t.Errorf("main screen saw %v", got)
+	}
+	claimed[0x5408] = true
+	if got, _ = mainSel.Find(); len(got) != 0 {
+		t.Errorf("main screen still saw a claimed model: %v", got)
+	}
 }
 
 type listBackend struct {

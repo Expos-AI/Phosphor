@@ -45,6 +45,13 @@ type Config struct {
 	// paused) while Windows has the monitors off, and before sleep.
 	ScreenOffWithDisplay bool `json:"screenOffWithDisplay"`
 
+	// ExtraScreens are the screens driven besides the main one, as "VVVV:PPPP"
+	// USB ids. Each has its own settings and themes; only the main screen's
+	// config uses this list. ExtraScreensAdopted records that the folders of
+	// earlier -device instances were looked at once.
+	ExtraScreens        []string `json:"extraScreens"`
+	ExtraScreensAdopted bool     `json:"extraScreensAdopted"`
+
 	AllowDeviceReset bool   `json:"allowDeviceReset"`
 	HealthCheck      bool   `json:"healthCheck"`
 	LHMPath          string `json:"lhmPath"`
@@ -120,6 +127,7 @@ func (s *configStore) Get() Config {
 	defer s.mu.Unlock()
 	c := s.cfg
 	c.CarouselThemes = append([]string(nil), s.cfg.CarouselThemes...)
+	c.ExtraScreens = append([]string(nil), s.cfg.ExtraScreens...)
 	return c
 }
 
