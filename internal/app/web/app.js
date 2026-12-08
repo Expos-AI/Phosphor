@@ -584,7 +584,24 @@ $('#layers').addEventListener('click', e => {
 function removeWidget(id) { T.widgets = T.widgets.filter(w => w.id !== id); sel = 'bg'; changed(true); renderProps(); }
 const newId = () => 'w' + Math.random().toString(36).slice(2, 8);
 
-$('#addBtn').onclick = e => { e.stopPropagation(); $('#addMenu').classList.toggle('open'); };
+// Under the button, right edges aligned, never taller than the room left
+// in the window (it scrolls inside itself then).
+function placeAddMenu() {
+  const m = $('#addMenu'); if (!m.classList.contains('open')) return;
+  const b = $('#addBtn').getBoundingClientRect();
+  m.style.maxHeight = '';
+  let top = b.bottom + 4;
+  const room = innerHeight - top - 8;
+  if (room < 180 && b.top > room) { // more room above: open upwards
+    m.style.maxHeight = (b.top - 12) + 'px';
+    top = Math.max(8, b.top - 4 - m.offsetHeight);
+  } else m.style.maxHeight = room + 'px';
+  m.style.top = top + 'px';
+  m.style.left = Math.max(8, Math.min(b.right - m.offsetWidth, innerWidth - m.offsetWidth - 8)) + 'px';
+}
+$('#addBtn').onclick = e => { e.stopPropagation(); $('#addMenu').classList.toggle('open'); placeAddMenu(); };
+addEventListener('resize', () => $('#addMenu').classList.remove('open'));
+addEventListener('scroll', e => { if (e.target !== $('#addMenu')) $('#addMenu').classList.remove('open'); }, true);
 document.addEventListener('click', () => $('#addMenu').classList.remove('open'));
 $('#addMenu').addEventListener('click', e => {
   const kind = e.target.dataset.kind; if (!kind) return;
