@@ -40,7 +40,7 @@ My FW360 Ultra screen kept dropping back to the logo and TRCC would lose it, som
 
 ## Themes, sensors and the editor
 
-**Themes that actually look good.** 21 built in, all animated: a reactor core that pulses red when the CPU runs hot, a warp starfield that speeds up with GPU load, Matrix-style digital rain that speeds up with CPU load, plus Cyber Red, RGB Spectrum (to match your fans) and Vaporwave sets.
+**Themes that actually look good.** 25 built in: a reactor core that pulses red when the CPU runs hot, a warp starfield that speeds up with GPU load, Matrix-style digital rain that speeds up with CPU load, plus Cyber Red, RGB Spectrum (to match your fans) and Vaporwave sets.
 
 <img src="docs/media/showcase.png" alt="Reactor Core, Hyperdrive and digital rain themes">
 

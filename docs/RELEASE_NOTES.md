@@ -1,12 +1,18 @@
 ## Phosphor 1.6.0 (beta)
 
-More than temps, and a cleaner look.
+More than temps, more screens, and a cleaner look.
+
+**After updating: click "Download & set up sensors" in Settings once.** The sensor library now lives in a folder only administrators can change (see Security below), so the old copy isn't used any more.
 
 - **Daily themes.** Three new themes that turn the cooler screen into a desk display: **Glass** (big clock, weather, temp chips), **Calendar** (a full month view) and **Aurora** (a neon ring with time, weather and temps). Plus **Wide - Daily** for long bar screens. They fit square, round and wide screens.
 - **Calendar widget.** A month grid or a one-week strip, drawn by Phosphor, no account or internet needed. Weeks start on Sunday with a 12-hour clock and on Monday otherwise.
 - **Weather widget.** Current temperature, conditions, today's high and low, with drawn icons for sun, moon, clouds, rain, snow, fog and storms. Turn it on under Settings > Weather and type your city. It comes from Open-Meteo (free, no account, no key), once every 15 minutes. It's off by default, and when it's off nothing is sent.
 - **Both are in the theme editor** (Add > Calendar / Weather), so you can put them on any theme.
 - **Polish everywhere.** The app window got a refresh: the screen preview now glows with the colours on your screen, a tidier screen card with plain-English model info, a smarter theme gallery, smoother controls and a cleaner settings page. History graphs show a guide grid and the live value straight away instead of an empty box.
+- **More than one screen.** One window can now drive several screens: Settings and themes are per screen, sensors are shared. A screen is added from the sidebar when it's plugged in.
+- **New screens.** MacroSilicon MS9132 panels (Myth.Cool Valkyrie 320×240) can be added as an extra screen. The Trofeo Vision 9.16 (0416:5408) now gets past the handshake, by using the USB endpoints the screen really has.
+- **Motherboard lights follow the screen (ASUS Aura).** A new per-screen setting takes the main colour of what the screen shows and puts it on an ASUS Aura motherboard's LEDs and RGB headers, without Armoury Crate. Nothing is saved to the board, so its own lighting is back after a power cycle.
+- **Security.** Everything Phosphor runs or loads with admin rights (the sensor library and script, the Start with Windows copy, the window's address) now lives in `%ProgramData%\Phosphor`, which only administrators can change; ffmpeg, the browser and Explorer run without admin rights; DLLs load only from System32; the page escapes everything a theme file can set, with a strict content policy. Corrupt settings files are kept instead of overwritten, and theme saves are atomic. Release downloads come with a signed build provenance (`gh attestation verify`).
 - **RAM, explained.** Task Manager groups Phosphor's sensor helper (a separate PowerShell process) and the window with it, so the total there is higher than Phosphor itself (around 25 to 40 MB).
 
 ## Phosphor 1.5.2 (beta)
