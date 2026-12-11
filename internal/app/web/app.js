@@ -63,6 +63,7 @@ async function pollState() {
     renderShape();
     renderGallery();
     renderSetup();
+    if (currentTab === 'settings') fillWeather();
     maybeOnboard();
   } catch (e) {
     $('#sideStatus .txt').textContent = 'UI disconnected';
@@ -98,9 +99,13 @@ function renderStatus() {
   const dot = $('#sideStatus .dot');
   dot.className = 'dot ' + (p.state === 'streaming' ? 'ok' : p.state === 'recovering' ? 'bad' : 'warn');
   $('#sideStatus .txt').textContent = STATE_TEXT[p.state] || p.state;
-  let line = STATE_TEXT[p.state] || p.state;
-  if (p.state === 'streaming') line += ` · ${p.fps.toFixed(1)} fps · ${p.kbps.toFixed(0)} KB/s · up ${p.uptime}`;
-  if (p.profileText) line += `<br>${esc(p.profileText)}`;
+  let line = `<b class="st-${p.state}">${STATE_TEXT[p.state] || p.state}</b>`;
+  if (p.state === 'streaming') line += ` · ${p.fps.toFixed(1)} fps · up ${p.uptime}`;
+  if (p.profileText) {
+    // "PM=6 SUB=0 480×480 JPEG mount=180° (Frozen Warframe Ultra / FW360 Ultra)" -> model · size
+    const model = (p.profileText.match(/\(([^)]+)\)\s*$/) || [])[1], size = (p.profileText.match(/\d+×\d+/) || [])[0];
+    line += `<br><span class="model" title="${esc(p.profileText)}">${esc([model, size].filter(Boolean).join(' · ') || p.profileText)}</span>`;
+  }
   if (p.recoveries) line += `<br>Auto-recovered ${p.recoveries}× · last: ${esc(p.lastError)}`;
   if (S.shown && S.config.carousel) line += `<br>Showing: ${esc(S.shown)}`;
   $('#statline').innerHTML = line;
@@ -162,9 +167,33 @@ $('#banners').addEventListener('click', async e => {
 
 // ---------- display tab ----------
 const liveImg = $('#livePreview');
+// Ambient glow: the preview frame's average colour lights up the space
+// around the screen, like the cooler does in a dark case.
+const glowCanvas = document.createElement('canvas'); glowCanvas.width = glowCanvas.height = 8;
+let glowAt = 0;
+function sampleGlow() {
+  if (Date.now() - glowAt < 1500 || !liveImg.naturalWidth) return;
+  glowAt = Date.now();
+  try {
+    const g = glowCanvas.getContext('2d', { willReadFrequently: true });
+    g.drawImage(liveImg, 0, 0, 8, 8);
+    const d = g.getImageData(0, 0, 8, 8).data;
+    let r = 0, gr = 0, b = 0, n = 0;
+    for (let i = 0; i < d.length; i += 4) {
+      const w = Math.max(d[i], d[i + 1], d[i + 2]); // weight bright, saturated pixels
+      r += d[i] * w; gr += d[i + 1] * w; b += d[i + 2] * w; n += w;
+    }
+    if (n > 0) {
+      const k = 255 / Math.max(1, Math.max(r, gr, b) / n);
+      const c = [r, gr, b].map(v => Math.round(Math.min(255, (v / n) * k)));
+      document.querySelector('.device').style.setProperty('--glow', `rgba(${c.join(',')},0.5)`);
+    }
+  } catch (e) { /* canvas unavailable: keep the default glow */ }
+}
 function refreshLive() {
   if (currentTab !== 'display' || document.hidden) return setTimeout(refreshLive, 400);
-  liveImg.onload = liveImg.onerror = () => setTimeout(refreshLive, 200);
+  liveImg.onload = () => { sampleGlow(); setTimeout(refreshLive, 200); };
+  liveImg.onerror = () => setTimeout(refreshLive, 200);
   liveImg.src = img('preview.jpg');
 }
 refreshLive();
@@ -223,12 +252,12 @@ function renderGallery() {
   const order = [...groups.keys()].sort((a, b) => rankFam(a, wideScreen) - rankFam(b, wideScreen) || a.localeCompare(b));
   $('#gallery').innerHTML = order.map(fam => `<div class="gal-group">${esc(fam)}</div>` + groups.get(fam).map(n => `
     <div class="thumb ${n === S.config.activeTheme ? 'active' : ''}" data-name="${esc(n)}" title="Click to show · double-click to edit">
-      ${n === S.shown && S.config.carousel ? '<span class="badge">ON SCREEN</span>' : ''}<span class="live">LIVE</span>
+      ${n === S.shown && S.config.carousel ? '<span class="badge">ON SCREEN</span>' : n === S.config.activeTheme ? '<span class="badge">ACTIVE</span>' : ''}
       <img loading="lazy" src="/api/themes/${enc(n)}/thumb.jpg?t=${TOKEN}&s=240&ar=${ar}&v=${thumbStamp}">
       <div>${esc(n.includes(' - ') ? n.split(' - ').slice(1).join(' - ') : n)}</div></div>`).join('')).join('');
 }
 const SHOWCASE = ['Hyperdrive', 'Reactor Core'];
-function rankFam(f, wide) { if (f === 'Wide') return wide ? -1 : 10; return ({ Showcase: 0, Matrix: 1, 'Cyber Red': 2, Spectrum: 3, Vaporwave: 4, Classic: 9 })[f] ?? 5; }
+function rankFam(f, wide) { if (f === 'Wide') return wide ? -1 : 10; return ({ Showcase: 0, Daily: 1, Matrix: 2, 'Cyber Red': 3, Spectrum: 4, Vaporwave: 5, Classic: 9 })[f] ?? 6; }
 // Hovering a theme plays it live in its card.
 let hoverTimer = null;
 $('#gallery').addEventListener('mouseover', e => {
@@ -333,7 +362,7 @@ $('#diagExport').onclick = () => {
 };
 
 // ---------- settings tab ----------
-const SET_FIELDS = ['fps', 'videoFps', 'quality', 'fahrenheit', 'smoothValues', 'carousel', 'carouselSeconds', 'nightMode', 'nightStart', 'nightEnd', 'nightBrightness', 'allowDeviceReset', 'closeTRCC', 'screenOffWithDisplay', 'healthCheck', 'verbose', 'lhmPath', 'ffmpegPath'];
+const SET_FIELDS = ['fps', 'videoFps', 'quality', 'fahrenheit', 'smoothValues', 'weatherOn', 'weatherPlace', 'carousel', 'carouselSeconds', 'nightMode', 'nightStart', 'nightEnd', 'nightBrightness', 'allowDeviceReset', 'closeTRCC', 'screenOffWithDisplay', 'healthCheck', 'verbose', 'lhmPath', 'ffmpegPath'];
 function fillSettings() {
   if (!S) return setTimeout(fillSettings, 300);
   const c = S.config;
@@ -348,6 +377,7 @@ function fillSettings() {
   $('#s_carouselThemes').innerHTML = S.themes.map(n => `<label class="check"><input type="checkbox" value="${esc(n)}" ${c.carouselThemes?.includes(n) ? 'checked' : ''}> ${esc(n)}</label>`).join('');
   $('#lhmFound').textContent = S.lhm ? 'Using: ' + S.lhm : 'LibreHardwareMonitorLib.dll not found yet.';
   $('#ffFound').textContent = S.ffmpeg ? 'Using: ' + S.ffmpeg : 'ffmpeg.exe not found, so video backgrounds are off.';
+  fillWeather();
   $('#adminNote').textContent = S.admin ? 'Running as administrator.' : 'Needs Phosphor to run as administrator (it does when started normally).';
 }
 function fillScreens(b, cur) {
@@ -373,10 +403,24 @@ $('#saveSettings').onclick = async () => {
   } catch (e) { fail(e); }
 };
 $('#openData').onclick = () => api('open', { method: 'POST' });
+function fillWeather() {
+  const st = (S.providers || {})['Weather'] || '';
+  const on = $('#s_weatherOn').checked;
+  $('#weatherPlaceRow').hidden = !on;
+  const saved = S.config.weatherOn;
+  let msg = 'Off. Nothing is sent anywhere.', bad = false;
+  if (on && !saved) msg = 'Click Save settings to turn it on.';
+  else if (on && (st === 'off' || st === '' || st === 'starting')) msg = 'Checking…';
+  else if (on && st.startsWith('ok')) msg = '✓ ' + st.slice(4, -1) + '. Updates every 15 minutes.';
+  else if (on) { msg = st.charAt(0).toUpperCase() + st.slice(1); bad = true; }
+  $('#weatherStatus').textContent = msg;
+  $('#weatherStatus').className = 'small ' + (bad ? 'warn-text' : 'muted');
+}
+$('#s_weatherOn').onchange = fillWeather;
 
 // ---------- theme editor ----------
 let edName = null, T = null, sel = 'bg', boxes = [], media = [];
-const KIND_LABEL = { sensor: 'Sensor', ring: 'Ring', bar: 'Bar', graph: 'Graph', clock: 'Clock', text: 'Text', image: 'Image', rect: 'Rect', brackets: 'HUD', sun: 'Sun', grid: 'Grid', scanlines: 'Lines', rain: 'Rain', warp: 'Warp' };
+const KIND_LABEL = { sensor: 'Sensor', ring: 'Ring', bar: 'Bar', graph: 'Graph', clock: 'Clock', text: 'Text', image: 'Image', rect: 'Rect', brackets: 'HUD', sun: 'Sun', grid: 'Grid', scanlines: 'Lines', rain: 'Rain', warp: 'Warp', calendar: 'Calendar', weather: 'Weather' };
 
 async function editorOpen() {
   if (!S) return setTimeout(editorOpen, 300);
@@ -544,6 +588,8 @@ $('#addMenu').addEventListener('click', e => {
     scanlines: { x: 0, y: 0, w: 0, h: 0, color: '#00000050', thickness: 3 },
     rain: { x: 0, y: 0, w: T.width || 480, h: T.height || 480, size: 16, color: '#d6ffe0', color2: '#00ff66', speed: 1, sensor: 'cpu.usage', min: 0, max: 100, name: 'Digital rain' },
     warp: { x: 0, y: 0, w: T.width || 480, h: T.height || 480, count: 240, speed: 0.45, sensor: 'gpu.usage', min: 0, max: 100, gradient: ['#3d4bff', '#00d0ff', '#ffffff'], name: 'Warp starfield' },
+    calendar: { x: cx - 150, y: cy - 130, w: 300, h: 260, size: 20, font: 'Rajdhani Bold', color: '#e8eef7', color2: '#ffffff70', color3: '#4fc3f7', format: 'month' },
+    weather: { x: cx - 150, y: cy - 60, w: 300, h: 120, size: 52, font: 'Rajdhani Bold', color: '#ffffff', color2: '#ffffffa0', format: 'full' },
     orbit: { kind: 'ring', sensor: '', w: 320, thickness: 4, segments: 6, gap: 24, startAngle: 0, sweep: 360, rotate: 30, color: '#7fdcff', glow: 4, name: 'Spinning ring' },
   }[kind];
   const w = Object.assign(base, d);
@@ -587,6 +633,8 @@ const FORMS = {
   grid: [F('Width', 'w', 'number'), F('Height', 'h', 'number'), F('Color', 'color', 'color'), F('Lines', 'count', 'number'), F('Line weight', 'thickness', 'number'), F('Scroll speed', 'spin', 'number', { step: 0.05 }), F('Neon glow', 'glow', 'number', { hint: 'px' })],
   rain: [F('Width', 'w', 'number'), F('Height', 'h', 'number'), F('Glyph size', 'size', 'number'), F('Font', 'font', 'font'), F('Head color', 'color', 'color'), F('Trail color', 'color2', 'color'), F('Speed', 'speed', 'number', { step: 0.1 }), F('Speed up with', 'sensor', 'sensor'), F('Idle at', 'min', 'number'), F('Full speed at', 'max', 'number'), F('Neon glow', 'glow', 'number', { hint: 'px' })],
   warp: [F('Width', 'w', 'number'), F('Height', 'h', 'number'), F('Stars', 'count', 'number'), F('Speed', 'speed', 'number', { step: 0.05 }), F('Color', 'color', 'color'), F('Colors (far → near)', 'gradient', 'gradient'), F('Speed up with', 'sensor', 'sensor'), F('Idle at', 'min', 'number'), F('Full speed at', 'max', 'number'), F('Neon glow', 'glow', 'number', { hint: 'px' })],
+  calendar: [F('Style', 'format', 'select', { opts: [['month', 'Month'], ['week', 'This week']] }), F('Width', 'w', 'number'), F('Height', 'h', 'number'), F('Font', 'font', 'font'), F('Size', 'size', 'number'), F('Day color', 'color', 'color'), F('Labels color', 'color2', 'color'), F('Today color', 'color3', 'color'), F('Header', 'text', 'text', { hint: '"-" hides it' }), F('Effects', '', 'section'), F('Today gradient', 'gradient', 'gradient'), F('Neon glow', 'glow', 'number', { hint: 'px' })],
+  weather: [F('Style', 'format', 'select', { opts: [['full', 'Icon, temp and details'], ['compact', 'Icon and temp'], ['icon', 'Icon only']] }), F('Width', 'w', 'number'), F('Height', 'h', 'number'), F('Font', 'font', 'font'), F('Size', 'size', 'number'), F('Color', 'color', 'color'), F('Details color', 'color2', 'color'), F('Neon glow', 'glow', 'number', { hint: 'px' })],
   scanlines: [F('Color', 'color', 'color', { hint: 'use transparency' }), F('Spacing', 'thickness', 'number'), F('Width (0 = full)', 'w', 'number'), F('Height', 'h', 'number')],
 };
 const BG_FORM = [

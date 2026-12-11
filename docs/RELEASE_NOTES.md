@@ -1,3 +1,14 @@
+## Phosphor 1.6.0 (beta)
+
+More than temps, and a cleaner look.
+
+- **Daily themes.** Three new themes that turn the cooler screen into a desk display: **Glass** (big clock, weather, temp chips), **Calendar** (a full month view) and **Aurora** (a neon ring with time, weather and temps). Plus **Wide - Daily** for long bar screens. They fit square, round and wide screens.
+- **Calendar widget.** A month grid or a one-week strip, drawn by Phosphor, no account or internet needed. Weeks start on Sunday with a 12-hour clock and on Monday otherwise.
+- **Weather widget.** Current temperature, conditions, today's high and low, with drawn icons for sun, moon, clouds, rain, snow, fog and storms. Turn it on under Settings > Weather and type your city. It comes from Open-Meteo (free, no account, no key), once every 15 minutes. It's off by default, and when it's off nothing is sent.
+- **Both are in the theme editor** (Add > Calendar / Weather), so you can put them on any theme.
+- **Polish everywhere.** The app window got a refresh: the screen preview now glows with the colours on your screen, a tidier screen card with plain-English model info, a smarter theme gallery, smoother controls and a cleaner settings page. History graphs show a guide grid and the live value straight away instead of an empty box.
+- **RAM, explained.** Task Manager groups Phosphor's sensor helper (a separate PowerShell process) and the window with it, so the total there is higher than Phosphor itself (around 25 to 40 MB).
+
 ## Phosphor 1.5.2 (beta)
 
 Fewer false alarms from Windows Defender.

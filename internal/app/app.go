@@ -21,7 +21,7 @@ import (
 	"github.com/Expos-AI/phosphor/internal/sensors"
 )
 
-const Version = "1.5.2"
+const Version = "1.6.0"
 
 // Platform is the OS-specific glue the app needs.
 type Platform interface {
@@ -45,6 +45,8 @@ type App struct {
 	Fonts    *render.Fonts
 	Plat     Platform
 	cfg      *configStore
+	// Weather is refreshed when its settings change (nil = no weather).
+	Weather interface{ Refresh() }
 
 	mu         sync.Mutex
 	themes     map[string]*render.Theme
@@ -139,7 +141,11 @@ func New(dataDir string, link *panel.Link, hub *sensors.Hub, fonts *render.Fonts
 func (a *App) Config() Config { return a.cfg.Get() }
 
 func (a *App) UpdateConfig(f func(*Config)) (Config, error) {
+	old := a.cfg.Get()
 	c, err := a.cfg.Update(f)
+	if a.Weather != nil && (old.WeatherOn != c.WeatherOn || old.WeatherPlace != c.WeatherPlace) {
+		a.Weather.Refresh()
+	}
 	a.applyLinkOptions(c)
 	a.Wake()
 	return c, err

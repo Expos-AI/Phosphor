@@ -21,6 +21,12 @@ func (f *Fake) Poll() []Reading {
 	}
 	return []Reading{
 		{Key: "cpu.temp", Label: "CPU temperature", Group: "CPU", Unit: "°C", Value: w(52, 9, 20, 0)},
+		{Key: "weather.temp", Label: "Temperature (Simulated City)", Group: "Weather", Unit: "°C", Value: 18},
+		{Key: "weather.high", Label: "Today's high", Group: "Weather", Unit: "°C", Value: 22},
+		{Key: "weather.low", Label: "Today's low", Group: "Weather", Unit: "°C", Value: 11},
+		{Key: "weather.code", Label: "Condition code (WMO)", Group: "Weather", Value: 2},
+		{Key: "weather.isDay", Label: "Daytime (1 = day)", Group: "Weather", Value: 1},
+		{Key: "weather.humidity", Label: "Humidity", Group: "Weather", Unit: "%", Value: 55},
 		{Key: "cpu.usage", Label: "CPU usage", Group: "CPU", Unit: "%", Value: w(28, 22, 11, 1)},
 		{Key: "cpu.clock", Label: "CPU clock", Group: "CPU", Unit: "MHz", Value: w(4650, 300, 7, 2)},
 		{Key: "cpu.power", Label: "CPU power", Group: "CPU", Unit: "W", Value: w(70, 30, 13, 0.5)},

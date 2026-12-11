@@ -4,21 +4,27 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 )
 
 // Config is everything the user can set. Saved as config.json.
 type Config struct {
-	ActiveTheme  string `json:"activeTheme"`
-	Orientation  int    `json:"orientation"` // 0 / 90 / 180 / 270, as the user sees it
-	Brightness   int    `json:"brightness"`  // 1..100
-	FPS          int    `json:"fps"`         // render rate for sensor themes
-	VideoFPS     int    `json:"videoFps"`    // render rate when the background moves
-	Quality      int    `json:"quality"`     // JPEG quality
-	Fahrenheit   bool   `json:"fahrenheit"`
-	Vivid        int    `json:"vivid"`        // 0..100 mid-tone + colour boost
-	Transition   string `json:"transition"`   // theme-change effect
-	ClockFormat  string `json:"clockFormat"`  // "24h", "12h" or "12h-ampm"
+	ActiveTheme string `json:"activeTheme"`
+	Orientation int    `json:"orientation"` // 0 / 90 / 180 / 270, as the user sees it
+	Brightness  int    `json:"brightness"`  // 1..100
+	FPS         int    `json:"fps"`         // render rate for sensor themes
+	VideoFPS    int    `json:"videoFps"`    // render rate when the background moves
+	Quality     int    `json:"quality"`     // JPEG quality
+	Fahrenheit  bool   `json:"fahrenheit"`
+	Vivid       int    `json:"vivid"`       // 0..100 mid-tone + colour boost
+	Transition  string `json:"transition"`  // theme-change effect
+	ClockFormat string `json:"clockFormat"` // "24h", "12h" or "12h-ampm"
+
+	// Weather is off unless turned on: it is the one feature that goes
+	// online regularly (Open-Meteo, every 15 minutes, no account).
+	WeatherOn    bool   `json:"weatherOn"`
+	WeatherPlace string `json:"weatherPlace"` // city as typed, e.g. "Austin, Texas"
 	Splash       bool   `json:"splash"`       // boot animation when the panel connects
 	SmoothValues bool   `json:"smoothValues"` // glide between sensor readings (costs CPU)
 
@@ -81,6 +87,10 @@ func (c *Config) sanitize() {
 	}
 	if !ok {
 		c.Transition = d.Transition
+	}
+	c.WeatherPlace = strings.TrimSpace(c.WeatherPlace)
+	if len(c.WeatherPlace) > 100 {
+		c.WeatherPlace = c.WeatherPlace[:100]
 	}
 	if c.ClockFormat != "12h" && c.ClockFormat != "12h-ampm" {
 		c.ClockFormat = "24h"

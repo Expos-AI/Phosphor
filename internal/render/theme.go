@@ -40,7 +40,8 @@ type Rect struct {
 	H int `json:"h"`
 }
 
-// Widget kinds: text, sensor, clock, bar, ring, graph, image, rect.
+// Widget kinds: text, sensor, clock, bar, ring, graph, image, rect,
+// calendar, weather (and the effect layers in widgets.go).
 type Widget struct {
 	ID      string  `json:"id"`
 	Kind    string  `json:"kind"`
@@ -222,6 +223,12 @@ func (t *Theme) Normalize() {
 			default:
 				w.Thickness = 14
 			}
+		}
+		if w.Kind == "calendar" && (w.W == 0 || w.H == 0) {
+			w.W, w.H = 300, 260
+		}
+		if w.Kind == "weather" && (w.W == 0 || w.H == 0) {
+			w.W, w.H = 300, 120
 		}
 		if w.Kind == "sun" && w.W == 0 {
 			w.W = 220

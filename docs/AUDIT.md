@@ -78,7 +78,7 @@ Transitions (0.75 s on a theme change) and the boot animation still allocate whi
 | X8 | Low | `cmd/phosphor/main_windows.go` | A second launch called the first instance's `/api/show` with no timeout and could hang forever if the first instance was wedged. | **Fixed.** 3 s timeout. |
 | X9 | Low | `app/server.go` `upload` | A failed media upload left a partial file. | **Fixed.** Removed on error. |
 | X10 | Info | `cmd/phosphor/platform_windows.go` | Start with Windows. | **Already right.** A Task Scheduler logon task with `RunLevel=HighestAvailable` and `InteractiveToken`: starts elevated at sign-in without a UAC prompt, no service, no registry Run key; removed cleanly by unticking the setting. Unchanged. |
-| X11 | Info | whole repo | Telemetry. | **None.** Phosphor makes network requests only when the user clicks "Download & set up sensors" (NuGet and the PawnIO GitHub release) or "Report my cooler" (opens a pre-filled GitHub page in the browser). No analytics, no update pings. The UI server listens on 127.0.0.1 only. `nvml.dll` is loaded by absolute path (no DLL search-order hijacking). |
+| X11 | Info | whole repo | Telemetry. | **None.** (Since 1.6.0 there is also an optional weather feature, off by default: when the user turns it on, Phosphor sends the city name once and then coordinates every 15 minutes to Open-Meteo. Nothing else.) Phosphor makes network requests only when the user clicks "Download & set up sensors" (NuGet and the PawnIO GitHub release) or "Report my cooler" (opens a pre-filled GitHub page in the browser). No analytics, no update pings. The UI server listens on 127.0.0.1 only. `nvml.dll` is loaded by absolute path (no DLL search-order hijacking). |
 
 ## 5. Diagnostics (new)
 
