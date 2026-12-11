@@ -10,6 +10,7 @@ import (
 	rdebug "runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // Crash capture. Phosphor has no console window, so a Go panic would vanish.
@@ -37,12 +38,55 @@ func CrashSetup() (crashed bool, trace string) {
 			crashed, trace = true, lastTrace(crashPath, was)
 		}
 	}
-	if f, err := os.OpenFile(crashPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644); err == nil {
-		_ = rdebug.SetCrashOutput(f, rdebug.CrashOptions{})
+	// After the trace was read and before the marker records the size.
+	if size > crashMaxBytes {
+		if err := keepTail(crashPath, crashKeepBytes); err != nil {
+			Warn("crash log: could not trim %s: %v", crashPath, err)
+		}
+	}
+	// Said out loud when it fails: otherwise a later crash leaves no trace
+	// and nobody knows why.
+	if f, err := os.OpenFile(crashPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644); err != nil {
+		Warn("crash log: could not open %s, so a crash won't be recorded: %v", crashPath, err)
+	} else {
+		if err := rdebug.SetCrashOutput(f, rdebug.CrashOptions{}); err != nil {
+			Warn("crash log: could not be set up, so a crash won't be recorded: %v", err)
+		}
 		f.Close() // SetCrashOutput keeps its own duplicate
 	}
-	_ = os.WriteFile(markerPath, []byte(strconv.FormatInt(fileSize(crashPath), 10)), 0o644)
+	if err := os.WriteFile(markerPath, []byte(strconv.FormatInt(fileSize(crashPath), 10)), 0o644); err != nil {
+		Warn("crash log: could not write %s, so a crash won't be noticed at the next start: %v", markerPath, err)
+	}
 	return crashed, trace
+}
+
+const (
+	crashMaxBytes  = 1 << 20   // trim crash.log at start once it is larger than this
+	crashKeepBytes = 256 << 10 // down to its most recent part
+)
+
+// keepTail cuts a file down to its last n bytes, starting at a line.
+func keepTail(p string, n int64) error {
+	f, err := os.Open(p)
+	if err != nil {
+		return err
+	}
+	st, err := f.Stat()
+	if err == nil && st.Size() > n {
+		_, err = f.Seek(st.Size()-n, io.SeekStart)
+	}
+	var b []byte
+	if err == nil {
+		b, err = io.ReadAll(f)
+	}
+	f.Close()
+	if err != nil {
+		return err
+	}
+	if i := bytes.IndexByte(b, '\n'); i >= 0 {
+		b = b[i+1:]
+	}
+	return os.WriteFile(p, b, 0o644)
 }
 
 // CleanExit removes the run marker.
@@ -107,35 +151,72 @@ func Tail(n int) []string {
 	return lines
 }
 
-var userRe *regexp.Regexp
-
-// Sanitize removes the Windows user name and profile path from log text so
-// it can be shared.
-func Sanitize(s string) string {
-	if home, err := os.UserHomeDir(); err == nil && len(home) > 3 {
-		s = replaceFold(s, home, "%USERPROFILE%")
-	}
-	if userRe == nil {
-		name := ""
-		if u, err := user.Current(); err == nil {
-			name = u.Username
-			if i := strings.LastIndexAny(name, `\/`); i >= 0 {
-				name = name[i+1:]
-			}
-		}
-		if name == "" {
-			name = os.Getenv("USERNAME")
-		}
-		if len(name) >= 2 {
-			userRe = regexp.MustCompile(`(?i)\b` + regexp.QuoteMeta(name) + `\b`)
-		} else {
-			userRe = regexp.MustCompile(`$^`)
-		}
-	}
-	return userRe.ReplaceAllString(s, "<user>")
+// mask is one replacement Sanitize makes.
+type mask struct {
+	re   *regexp.Regexp
+	repl string
 }
 
-func replaceFold(s, old, repl string) string {
-	re := regexp.MustCompile(`(?i)` + regexp.QuoteMeta(old))
-	return re.ReplaceAllLiteralString(s, repl)
+// A USB serial number identifies one physical device. It is the last part
+// of a device instance id (USB\VID_0416&PID_5302\SERIAL) and the part after
+// the ids in an interface path (\\?\usb#vid_0416&pid_5302#serial#{guid},
+// \\?\hid#vid_0416&pid_5302&mi_00#serial#{guid}). VID, PID, the interface
+// number and the GUID say only what kind of device it is and are kept.
+var (
+	instanceIDRe = regexp.MustCompile(`(?i)\b((?:USB|HID)\\+VID_[0-9A-F]{4}&PID_[0-9A-F]{4}(?:&[0-9A-Z_]+)*\\+)[^\\\s"'#:,;)\]]+`)
+	devPathRe    = regexp.MustCompile(`(?i)\b((?:usb|hid)#vid_[0-9a-f]{4}&pid_[0-9a-f]{4}(?:&[0-9a-z_]+)*#)[^#\\\s"',;)\]]+`)
+)
+
+// buildMasks lists what Sanitize hides: the profile folder, USB serial
+// numbers, the computer's name and the user's.
+func buildMasks(home, host, name string) []mask {
+	var m []mask
+	if len(home) > 3 {
+		m = append(m, mask{regexp.MustCompile(`(?i)` + regexp.QuoteMeta(home)), "%USERPROFILE%"})
+	}
+	m = append(m, mask{instanceIDRe, "${1}<serial>"}, mask{devPathRe, "${1}<serial>"})
+	// The computer name before the user name: it often contains it.
+	// Not a short or everyday name: a PC called "USB" or "Screen" would
+	// blank that word out of every line.
+	if len(host) >= 4 && !commonWord[strings.ToLower(host)] {
+		m = append(m, mask{regexp.MustCompile(`(?i)\b` + regexp.QuoteMeta(host) + `\b`), "<computer>"})
+	}
+	if len(name) >= 2 {
+		m = append(m, mask{regexp.MustCompile(`(?i)\b` + regexp.QuoteMeta(name) + `\b`), "<user>"})
+	}
+	return m
+}
+
+// Built once: Sanitize is called from concurrent HTTP handlers.
+var commonWord = map[string]bool{"user": true, "admin": true, "screen": true, "panel": true, "phosphor": true,
+	"windows": true, "desktop": true, "device": true, "theme": true, "sensor": true, "error": true}
+
+var masks = sync.OnceValue(func() []mask {
+	home, _ := os.UserHomeDir()
+	host, _ := os.Hostname()
+	if host == "" {
+		host = os.Getenv("COMPUTERNAME")
+	}
+	name := ""
+	if u, err := user.Current(); err == nil {
+		name = u.Username
+		if i := strings.LastIndexAny(name, `\/`); i >= 0 {
+			name = name[i+1:]
+		}
+	}
+	if name == "" {
+		name = os.Getenv("USERNAME")
+	}
+	return buildMasks(home, host, name)
+})
+
+// Sanitize removes the Windows user name, the profile path, the computer
+// name and USB serial numbers from log text so it can be shared.
+func Sanitize(s string) string { return sanitize(s, masks()) }
+
+func sanitize(s string, masks []mask) string {
+	for _, m := range masks {
+		s = m.re.ReplaceAllString(s, m.repl)
+	}
+	return s
 }

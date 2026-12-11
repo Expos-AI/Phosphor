@@ -3,7 +3,9 @@ package app
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -145,7 +147,10 @@ func (a *App) appChecks(d Diagnostics) []Check {
 		add("Access denied", "warn", fmt.Sprintf("Windows refused access to the screen %d time(s) because another program had it open", t.BusyWaits))
 	}
 
-	for name, st := range d.Sensors {
+	// In name order: a map is walked in a different order every time, which
+	// made these rows swap places on each refresh of the page.
+	for _, name := range slices.Sorted(maps.Keys(d.Sensors)) {
+		st := d.Sensors[name]
 		status := "ok"
 		low := strings.ToLower(st)
 		if !strings.HasPrefix(low, "ok") {
@@ -175,6 +180,7 @@ func (a *App) DiagnosticsText() string {
 		fmt.Fprintf(&b, "[%-4s] %s: %s\n", strings.ToUpper(c.Status), c.Name, c.Detail)
 	}
 	b.WriteString("\n")
+	d.Panel.Device = usbID(d.Panel.Device) // the full id ends in the serial number
 	js, _ := json.MarshalIndent(struct {
 		Panel     panel.Status `json:"panel"`
 		Transport panel.Stats  `json:"transport"`

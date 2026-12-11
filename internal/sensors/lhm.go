@@ -1,6 +1,7 @@
 package sensors
 
 import (
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"sort"
@@ -15,6 +16,34 @@ type lhmSensor struct {
 	HWType string  `json:"ht"`
 	Type   string  `json:"t"`
 	Value  float64 `json:"v"`
+}
+
+var nonFinite = regexp.MustCompile(`:\s*(NaN|-?Infinity)\b`)
+
+// parseRows decodes one line of sidecar output. PowerShell's ConvertTo-Json
+// writes NaN and Infinity as bare words, which isn't JSON; rows with such a
+// value (or none) are dropped instead of failing the whole line.
+func parseRows(line string) ([]lhmSensor, error) {
+	line = strings.TrimPrefix(line, "\xef\xbb\xbf")
+	if strings.Contains(line, "NaN") || strings.Contains(line, "Infinity") {
+		line = nonFinite.ReplaceAllString(line, ":null")
+	}
+	var raw []struct {
+		lhmSensor
+		V *float64 `json:"v"`
+	}
+	if err := json.Unmarshal([]byte(line), &raw); err != nil {
+		return nil, err
+	}
+	rows := make([]lhmSensor, 0, len(raw))
+	for _, r := range raw {
+		if r.V == nil {
+			continue
+		}
+		r.lhmSensor.Value = *r.V
+		rows = append(rows, r.lhmSensor)
+	}
+	return rows, nil
 }
 
 var unitFor = map[string]string{

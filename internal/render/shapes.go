@@ -125,10 +125,18 @@ func arcPoints(cx, cy, r, a0, a1 float64) [][2]float64 {
 	return appendArc(nil, cx, cy, r, a0, a1)
 }
 
+// maxArcPoints is far more than any arc needs (a full circle takes 121); it
+// keeps a wild angle from asking for millions of points.
+const maxArcPoints = 2048
+
 // appendArc appends the arc's points to pts.
 func appendArc(pts [][2]float64, cx, cy, r, a0, a1 float64) [][2]float64 {
 	// angles in degrees, 0 = 12 o'clock, clockwise
-	n := int(math.Ceil(math.Abs(a1-a0)/3)) + 1
+	span := math.Abs(a1 - a0)
+	if math.IsNaN(span) || math.IsInf(span, 0) {
+		return pts
+	}
+	n := int(math.Ceil(math.Min(span, 3*maxArcPoints)/3)) + 1
 	if n < 2 {
 		n = 2
 	}

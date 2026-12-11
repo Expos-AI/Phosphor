@@ -20,6 +20,7 @@ var (
 	pPowerReadACValue     = powrprof.NewProc("PowerReadACValueIndex")
 	pPowerReadDCValue     = powrprof.NewProc("PowerReadDCValueIndex")
 	pGetProcessHandles    = kernel32.NewProc("GetProcessHandleCount")
+	pGetSystemPowerStatus = kernel32.NewProc("GetSystemPowerStatus")
 	pK32GetProcessMemInfo = kernel32.NewProc("K32GetProcessMemoryInfo")
 )
 
@@ -66,6 +67,20 @@ func selectiveSuspend() (ac, dc uint32, ok bool) {
 	return ac, dc, r1 == 0 && r2 == 0
 }
 
+// hasBattery reports whether the PC has a battery. A desktop's power plan
+// still carries an "on battery" value for every setting, which Windows
+// doesn't show and which never applies.
+func hasBattery() bool {
+	var st struct {
+		ACLine, BatteryFlag, BatteryPercent, Flags byte
+		LifeTime, FullLifeTime                     uint32
+	}
+	if r, _, _ := pGetSystemPowerStatus.Call(uintptr(unsafe.Pointer(&st))); r == 0 {
+		return true // unknown: report both values
+	}
+	return st.BatteryFlag&128 == 0 && st.BatteryFlag != 255
+}
+
 func serviceInstalled(name string) bool {
 	k, err := registry.OpenKey(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Services\`+name, registry.QUERY_VALUE)
 	if err != nil {
@@ -90,10 +105,17 @@ func (w winPlatform) SystemChecks() []app.Check {
 	}
 
 	if ac, dc, ok := selectiveSuspend(); ok {
-		if ac == 0 && dc == 0 {
+		const fix = " (Windows may power down idle USB devices). Phosphor keeps its own connection awake, but if the screen drops out: Control Panel > Power Options > Change plan settings > Change advanced power settings > USB settings > USB selective suspend setting > Disabled."
+		battery := hasBattery()
+		switch {
+		case ac == 0 && (dc == 0 || !battery):
 			add("USB selective suspend", "ok", "off in the active power plan")
-		} else {
-			add("USB selective suspend", "warn", "on in the active power plan (Windows may power down idle USB devices). Phosphor keeps its own connection awake, but if the screen drops out: Control Panel > Power Options > Change plan settings > Change advanced power settings > USB settings > USB selective suspend setting > Disabled.")
+		case ac == 0:
+			add("USB selective suspend", "warn", "off when plugged in, but on when running on battery"+fix)
+		case battery && dc == 0:
+			add("USB selective suspend", "warn", "off on battery, but on when plugged in"+fix)
+		default:
+			add("USB selective suspend", "warn", "on in the active power plan"+fix)
 		}
 	}
 

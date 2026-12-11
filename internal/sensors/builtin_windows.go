@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,6 +15,9 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/Expos-AI/phosphor/internal/logx"
+	"github.com/Expos-AI/phosphor/internal/secdir"
 )
 
 var (
@@ -68,13 +72,25 @@ type Builtin struct {
 	memMTs   float64 // configured RAM speed (MT/s), read once
 }
 
-// readMemSpeed asks WMI for the RAM's configured speed once at start.
-func (b *Builtin) readMemSpeed() {
-	cmd := exec.Command("powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
-		"(Get-CimInstance Win32_PhysicalMemory | Measure-Object -Property ConfiguredClockSpeed -Maximum).Maximum")
+// readMemSpeed asks WMI for the RAM's configured speed once at start. WMI
+// can hang, so the PowerShell that asks is given 20 seconds.
+func (b *Builtin) readMemSpeed(ctx context.Context) {
+	defer func() {
+		if r := recover(); r != nil {
+			logx.Error("sensors: reading the memory speed crashed: %v\n%s", r, debug.Stack())
+		}
+	}()
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	ps := secdir.System("WindowsPowerShell", "v1.0", "powershell.exe")
+	cmd := exec.CommandContext(ctx, ps, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+		"$env:PSModulePath = $PSHOME + '\\Modules'; (Get-CimInstance Win32_PhysicalMemory | Measure-Object -Property ConfiguredClockSpeed -Maximum).Maximum")
+	cmd.Env = psEnv(ps)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
+	cmd.WaitDelay = 3 * time.Second
 	out, err := cmd.Output()
 	if err != nil {
+		logx.Debug("sensors: the memory speed could not be read: %v", err)
 		return
 	}
 	if v, err := strconv.ParseFloat(strings.TrimSpace(string(out)), 64); err == nil && v > 0 {
@@ -91,7 +107,7 @@ func (b *Builtin) Name() string { return "Windows counters" }
 func (b *Builtin) Status() string { b.mu.Lock(); defer b.mu.Unlock(); return b.status }
 
 func (b *Builtin) Start(ctx context.Context) error {
-	go b.readMemSpeed()
+	go b.readMemSpeed(ctx)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if r, _, _ := procOpenQuery.Call(0, 0, uintptr(unsafe.Pointer(&b.query))); r != 0 {

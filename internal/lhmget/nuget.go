@@ -140,7 +140,16 @@ type Result struct {
 
 // Install downloads id@version (or the latest stable) plus its .NET Framework
 // dependency tree and copies every managed DLL into dir (flat).
+//
+// The new copy is built in a folder next to dir and swapped in only once it
+// is complete, so a failed download leaves a working install alone. The
+// sibling folder is on the same volume (the swap is two renames) and
+// inherits the parent's permissions.
 func Install(fetch Fetch, id, version, dir string, progress func(string)) (*Result, error) {
+	dir = filepath.Clean(dir)
+	if isLink(dir) {
+		return nil, fmt.Errorf("%s is a link to another folder; refusing to install through it", dir)
+	}
 	if version == "" {
 		v, err := LatestStable(fetch, id)
 		if err != nil {
@@ -148,20 +157,24 @@ func Install(fetch Fetch, id, version, dir string, progress func(string)) (*Resu
 		}
 		version = v
 	}
-	// The previous copy may still be held for a moment by an exiting process.
-	var rmErr error
-	for i := 0; i < 6; i++ {
-		if rmErr = os.RemoveAll(dir); rmErr == nil {
-			break
-		}
-		time.Sleep(500 * time.Millisecond)
-	}
-	if rmErr != nil {
-		return nil, rmErr
-	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	parent, base := filepath.Dir(dir), filepath.Base(dir)
+	if err := os.MkdirAll(parent, 0o755); err != nil {
 		return nil, err
 	}
+	// Left behind by a run that failed or was cut short.
+	if ents, err := os.ReadDir(parent); err == nil {
+		for _, e := range ents {
+			if strings.HasPrefix(e.Name(), base+".new-") || strings.HasPrefix(e.Name(), base+".old-") {
+				_ = os.RemoveAll(filepath.Join(parent, e.Name()))
+			}
+		}
+	}
+	tmp, err := os.MkdirTemp(parent, base+".new-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(tmp) // gone already after a successful swap
+
 	res := &Result{Dir: dir, Version: version}
 	seen := map[string]bool{}
 	var walk func(id, ver string, depth int) error
@@ -184,7 +197,7 @@ func Install(fetch Fetch, id, version, dir string, progress func(string)) (*Resu
 		if err != nil {
 			return fmt.Errorf("%s %s: %w", id, ver, err)
 		}
-		n, err := copyBestLib(files, dir)
+		n, err := copyBestLib(files, tmp)
 		if err != nil {
 			return err
 		}
@@ -199,11 +212,59 @@ func Install(fetch Fetch, id, version, dir string, progress func(string)) (*Resu
 	if err := walk(id, version, 0); err != nil {
 		return nil, err
 	}
-	if _, err := os.Stat(filepath.Join(dir, id+".dll")); err != nil {
+	if _, err := os.Stat(filepath.Join(tmp, id+".dll")); err != nil {
 		return nil, fmt.Errorf("%s.dll missing after install (installed: %s)", id, strings.Join(res.Packages, ", "))
+	}
+	if err := swap(tmp, dir); err != nil {
+		return nil, err
 	}
 	sort.Strings(res.Packages)
 	return res, nil
+}
+
+// swap puts the finished folder at dir, moving the previous one aside first.
+// If that one can't be moved (a process still has its DLLs loaded) it stays
+// in place and the install fails.
+func swap(tmp, dir string) error {
+	if isLink(dir) {
+		return fmt.Errorf("%s is a link to another folder; refusing to install through it", dir)
+	}
+	old := ""
+	if _, err := os.Lstat(dir); err == nil {
+		old = fmt.Sprintf("%s.old-%d", dir, time.Now().UnixNano())
+		// The previous copy may still be held for a moment by an exiting process.
+		var err error
+		for i := 0; i < 10; i++ {
+			if err = os.Rename(dir, old); err == nil {
+				break
+			}
+			time.Sleep(500 * time.Millisecond)
+		}
+		if err != nil {
+			return fmt.Errorf("the current copy in %s is in use and was kept: %w", dir, err)
+		}
+	}
+	if err := os.Rename(tmp, dir); err != nil {
+		if old != "" {
+			_ = os.Rename(old, dir) // put the previous copy back
+		}
+		return err
+	}
+	if old != "" {
+		_ = os.RemoveAll(old) // what can't be removed now goes on the next install
+	}
+	return nil
+}
+
+// isLink reports whether path is a symlink, junction or other reparse point
+// (or not a folder at all): installing "into" one would write wherever it
+// points.
+func isLink(path string) bool {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return false // doesn't exist yet
+	}
+	return !fi.IsDir() || fi.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0
 }
 
 // frameworkProvided lists packages whose .NET Framework build is just a
@@ -307,6 +368,11 @@ func copyFrom(files map[string]*zip.File, root, dir string) (int, bool, error) {
 		base := path.Base(strings.ReplaceAll(f.Name, `\`, "/"))
 		if !strings.EqualFold(path.Ext(base), ".dll") {
 			continue
+		}
+		// The base name can't leave dir, but "x:y.dll" would name a drive or
+		// an alternate data stream.
+		if strings.ContainsAny(base, `:\/`) || !filepath.IsLocal(base) {
+			return n, true, fmt.Errorf("package has a file with an unsafe name: %q", f.Name)
 		}
 		rc, err := f.Open()
 		if err != nil {

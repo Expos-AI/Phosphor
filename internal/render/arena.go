@@ -19,6 +19,7 @@ type arena struct {
 	pts  [][2]float64 // polygon scratch, consumed immediately by painter.polygon
 	f32  [][]float32
 	fn   int
+	used int // bytes handed out since reset
 }
 
 // floats returns an n-element float32 scratch slice (not cleared), valid
@@ -27,6 +28,7 @@ func (a *arena) floats(n int) []float32 {
 	if a == nil {
 		return make([]float32, n)
 	}
+	a.used += 4 * n
 	if a.fn < len(a.f32) && cap(a.f32[a.fn]) >= n {
 		f := a.f32[a.fn][:n]
 		a.fn++
@@ -44,7 +46,7 @@ func (a *arena) floats(n int) []float32 {
 
 func (a *arena) reset() {
 	if a != nil {
-		a.n, a.rn, a.fn = 0, 0, 0
+		a.n, a.rn, a.fn, a.used = 0, 0, 0, 0
 	}
 }
 
@@ -53,6 +55,7 @@ func (a *arena) bytes(size int) []byte {
 	if a == nil {
 		return make([]byte, size)
 	}
+	a.used += size
 	var b []byte
 	if a.n < len(a.bufs) && cap(a.bufs[a.n]) >= size {
 		b = a.bufs[a.n][:size]
@@ -93,6 +96,7 @@ func (a *arena) rasterizer(w, h int) *vector.Rasterizer {
 	if a == nil {
 		return vector.NewRasterizer(w, h)
 	}
+	a.used += 4 * w * h
 	if a.rn < len(a.ras) {
 		z := a.ras[a.rn]
 		a.rn++

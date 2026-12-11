@@ -60,7 +60,7 @@ Smooth gauges, warning values that pulse, glitch/fade/slide/wipe transitions, a 
 2. Grab `Phosphor-windows-x64.zip` from [Releases](https://github.com/Expos-AI/phosphor/releases/latest) and unzip it.
 3. Run `Phosphor.exe`. It needs admin to repair the USB device and read CPU temps (same as TRCC). It isn't code signed, so SmartScreen will probably complain: More info > Run anyway. Releases are built by GitHub Actions from this repo and have SHA-256 checksums.
 4. Click **Set up automatically** in the yellow banner. That downloads LibreHardwareMonitor from NuGet and the PawnIO driver from GitHub. This is the only time the app goes online.
-5. Turn on Settings > Start with Windows. It starts Phosphor with admin rights at sign-in, without a UAC prompt every time.
+5. Turn on Settings > Start with Windows. It starts Phosphor with admin rights at sign-in, without a UAC prompt every time. The task runs a copy of the exe kept in `%ProgramData%\Phosphor\bin`, a folder only administrators can write, so nothing can swap the exe that starts with admin rights. The copy is refreshed whenever you run a different `Phosphor.exe` yourself, and removed when you turn the setting off.
 
 Closing the window leaves it in the tray. Use Exit in the tray menu to quit.
 
@@ -76,12 +76,14 @@ Updating: close Phosphor and run the new exe. Settings and themes carry over (fr
 | Thermalright | GrandVision 360, Mjolnir Vision 360, Wonder Vision Pro 360, Frozen Warframe Pro, other bulk USB panels | 87AD:70DB | should work |
 | Thermalright | Trofeo Vision, Assassin Spirit 120 Vision, AS120/BA120 Vision, Frozen Warframe / SE / Pro (HID versions), Elite Vision, LC5 | 0416:5302 | untested |
 | Thermalright | TARAN ARMS, Elite Vision 360 | 0418:5303, 0418:5304, 0416:5406 | untested |
-| Thermalright | Trofeo Vision 9.16 | 0416:5408, 0416:5409 | untested |
+| Thermalright | Trofeo Vision 9.16 | 0416:5408 | tested |
+| Thermalright | Trofeo Vision 9.16 (LY1) | 0416:5409 | untested |
 | Thermalright | Frozen Horizon Pro, Frozen Magic Pro, Frozen Vision V2, Core Vision, Elite Vision, AK120/AX120/PA120 Digital, Wonder Vision, Frozen Warframe / 360 / SE (drive versions) | 87CD:70DB, 0402:3922 | untested |
 | NZXT | Kraken Z53, Z63, Z73 | 1E71:3008 | untested |
 | NZXT | Kraken 2023, Kraken Elite 2023 | 1E71:300E, 1E71:300C | untested |
 | NZXT | Kraken Plus 2024, Kraken Elite RGB 2024 | 1E71:3014, 1E71:3012 | untested |
 | Corsair | iCUE H100i/H150i/H170i Elite LCD (and LCD upgrade kit), iCUE LINK LCD (Titan), XC7 RGB Elite LCD | 1B1C:0C39, 0C33, 0C4E, 0C42 | untested |
+| MacroSilicon (Myth.Cool) | Valkyrie 320×240 and other MS9132 screens set up by Myth.Cool | 345F:9132 | tested, [second instance](#more-than-one-screen) |
 
 "Untested" means the driver follows the protocol other projects documented but nobody has run Phosphor on that cooler yet. If you have one, [let me know how it goes](../../issues/new?template=device_report.yml), even if it just works.
 
@@ -93,6 +95,18 @@ Notes:
 - Thermalright HID screens work with the normal Windows driver. If you swapped it to WinUSB with Zadig for another tool, that works too.
 - The automatic USB repair (restarting/reinstalling the device) only runs on Thermalright screens. Other brands just reconnect.
 - Lian Li, ASUS, MSI, DeepCool and other brands aren't supported yet because their protocols haven't been documented anywhere I could find.
+- MacroSilicon MS9132 screens (Myth.Cool's Valkyrie) use the libusb-win32 driver that Myth.Cool installs, so install Myth.Cool once and then close it. The same chip ships in plain USB-to-HDMI adapters, so Phosphor only drives it in an instance started for it (below).
+
+### More than one screen
+
+One Phosphor window drives all your screens. When a second supported screen is plugged in, the sidebar shows **+ Add** for it under **Screens**; click it and the screen starts streaming. Click a screen in that list to switch what the window shows: the preview, themes, theme editor, Display options and Settings are per screen, so each one has its own theme, orientation and brightness. The **×** next to an extra screen stops driving it (its themes and settings are kept, so it can be added back).
+
+- Sensors, the tray icon and Start with Windows are shared. Pause and Reconnect in the tray menu apply to every screen.
+- An extra screen keeps its settings and themes in `%APPDATA%\Phosphor-VVVV-PPPP` (for example `Phosphor-345F-9132`).
+- MS9132 screens are never taken automatically, because the same chip is in plain USB-to-HDMI adapters; they only run once you add them.
+- Two screens with the same USB ID aren't supported yet.
+
+Earlier builds needed a second Phosphor per extra screen, started with `-device VID:PID`. A screen set up that way is picked up by the main window the first time it starts, with its themes and settings, and its separate Start with Windows entry is removed. `-device` still works if you prefer a separate instance; while one runs, the main window waits for it to exit before driving that screen.
 
 ## Troubleshooting
 
@@ -109,7 +123,7 @@ Phosphor is built for these: *Thermalright LCD stuck on logo*, *TRCC not detecti
 
 ## Privacy
 
-No telemetry. Nothing goes online except the sensor download when you click it (nuget.org and github.com only); Report my cooler just opens a GitHub page in your browser. The Diagnostics tab and its export only read things on your PC. The UI runs on 127.0.0.1 with a random token. Settings and themes are in `%APPDATA%\Phosphor`.
+No telemetry. Nothing goes online except the sensor download when you click it (nuget.org and github.com only); Report my cooler just opens a GitHub page in your browser. The Diagnostics tab and its export only read things on your PC. The UI runs on 127.0.0.1 with a random token. Settings and themes are in `%APPDATA%\Phosphor`. What Phosphor runs or loads with admin rights (the sensor library, the Start with Windows copy) is in `%ProgramData%\Phosphor`, which only administrators can open.
 
 Phosphor doesn't install any drivers itself. The screen uses Windows' built-in WinUSB or HID drivers. Sensors come from LibreHardwareMonitor, which uses the PawnIO driver (it has its own installer you click through). Phosphor won't load a LibreHardwareMonitor older than 0.9.5, because those use the old WinRing0 driver with a known security hole. Theme files you import are size-checked and sanitized before anything is unpacked. The full security and reliability review is in [docs/AUDIT.md](docs/AUDIT.md).
 

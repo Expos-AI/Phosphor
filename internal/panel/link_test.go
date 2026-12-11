@@ -2,6 +2,8 @@ package panel
 
 import (
 	"context"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -195,7 +197,8 @@ func TestNoRepairWhileBlocked(t *testing.T) {
 	if r != 0 || ri != 0 {
 		t.Fatalf("repaired a device another program holds: %d restarts, %d reinstalls", r, ri)
 	}
-	if st := l.Status(); st.LastError != "TRCC.exe is using the screen" {
+	// The blocker is named, and the error that ended the session stays visible.
+	if st := l.Status(); !strings.HasPrefix(st.LastError, "TRCC.exe is using the screen (") || !strings.Contains(st.LastError, "simulated I/O error") {
 		t.Fatalf("last error %q", st.LastError)
 	}
 }
@@ -376,4 +379,145 @@ func TestBusyBacksOffExponentially(t *testing.T) {
 	if s := l.Stats(); s.BusyWaits < 2 {
 		t.Fatalf("busy waits %d", s.BusyWaits)
 	}
+}
+
+// connects counts OnConnect calls.
+func connects(l *Link) *atomic.Int32 {
+	var n atomic.Int32
+	l.OnConnect(func(Profile) { n.Add(1) })
+	return &n
+}
+
+func TestKickBeforeConnectDoesNotDropFreshSession(t *testing.T) {
+	f := NewFake()
+	l := NewLink(f, Options{Keepalive: time.Hour})
+	n := connects(l)
+	l.Kick() // as the resume kick does while the link is still finding the screen
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go l.Run(ctx)
+	waitFor(t, "connect", 2*time.Second, func() bool { return l.Status().State == StateStreaming })
+	time.Sleep(300 * time.Millisecond)
+	if c, s := n.Load(), l.Stats().Sessions; c != 1 || s != 1 {
+		t.Fatalf("%d connects, %d sessions; a kick from before the open restarted the new session", c, s)
+	}
+	// A kick after the connect still reconnects, once.
+	l.Kick()
+	waitFor(t, "reconnect", 2*time.Second, func() bool { return n.Load() == 2 })
+	time.Sleep(200 * time.Millisecond)
+	if c := n.Load(); c != 2 {
+		t.Fatalf("%d connects after one kick, want 2", c)
+	}
+}
+
+func TestKickDuringHandshakeReconnectsOnce(t *testing.T) {
+	f := NewFake()
+	f.ReadDelay = 400 * time.Millisecond
+	l := NewLink(f, Options{Keepalive: time.Hour})
+	n := connects(l)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go l.Run(ctx)
+	waitFor(t, "connecting", time.Second, func() bool { return l.Status().State == StateConnecting })
+	time.Sleep(50 * time.Millisecond)
+	l.Kick()
+	waitFor(t, "connect", 3*time.Second, func() bool { return l.Status().State == StateStreaming })
+	time.Sleep(600 * time.Millisecond)
+	f.mu.Lock()
+	opens, closes := f.Opens, f.Closes
+	f.mu.Unlock()
+	if c := n.Load(); c != 1 || opens != 2 || closes != 1 {
+		t.Fatalf("%d connects, %d opens, %d closes; want 1, 2 (the interrupted one and the new one), 1", c, opens, closes)
+	}
+}
+
+func TestPauseAndCancelInterruptHandshake(t *testing.T) {
+	f := NewFake()
+	f.ReadDelay = 30 * time.Second // a handshake that would take half a minute
+	l := NewLink(f, Options{})
+	n := connects(l)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stopped := make(chan struct{})
+	go func() { l.Run(ctx); close(stopped) }()
+	waitFor(t, "connecting", time.Second, func() bool { return l.Status().State == StateConnecting })
+	time.Sleep(50 * time.Millisecond)
+	l.SetPaused(true)
+	waitFor(t, "paused", time.Second, func() bool { return l.Status().State == StatePaused })
+	f.mu.Lock()
+	opens, closes := f.Opens, f.Closes
+	f.mu.Unlock()
+	if opens != 1 || closes != 1 {
+		t.Fatalf("%d opens, %d closes after pausing mid-handshake; want 1 and 1", opens, closes)
+	}
+
+	l.SetPaused(false)
+	waitFor(t, "connecting again", 2*time.Second, func() bool { return l.Status().State == StateConnecting })
+	time.Sleep(50 * time.Millisecond)
+	cancel() // what removing the screen does
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("Run didn't return within 1 s of the cancel; the handshake wasn't interrupted")
+	}
+	f.mu.Lock()
+	opens, closes = f.Opens, f.Closes
+	f.mu.Unlock()
+	if opens != closes || n.Load() != 0 {
+		t.Fatalf("%d opens, %d closes, %d connects; every transport must be closed once and none connected", opens, closes, n.Load())
+	}
+}
+
+func TestStaleNudgeDoesNotSkipTheDropWait(t *testing.T) {
+	f := NewFake()
+	l := NewLink(f, Options{Keepalive: 20 * time.Millisecond, AllowDeviceReset: true})
+	l.staleNudge = 200 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go l.Run(ctx)
+	waitFor(t, "connect", 2*time.Second, func() bool { return l.Status().State == StateStreaming })
+	_, gen, _ := l.Profile()
+	l.Submit([]byte{1, 2, 3}, gen)
+	l.Nudge() // some other USB device arrived, long before the drop
+	time.Sleep(400 * time.Millisecond)
+	f.mu.Lock()
+	f.GoneWrites = 1
+	f.mu.Unlock()
+	waitFor(t, "drop", 2*time.Second, func() bool { return l.Status().State == StateRecovering })
+	time.Sleep(time.Second)
+	if st := l.Status().State; st != StateRecovering {
+		t.Fatalf("state %s 1 s after the drop; an old nudge cut the wait for the screen short", st)
+	}
+	l.Nudge() // the screen is back: a fresh nudge still ends the wait
+	waitFor(t, "back", time.Second, func() bool { return l.Status().State == StateStreaming })
+}
+
+func TestGoneOpenWaitsThenEscalates(t *testing.T) {
+	if testing.Short() {
+		t.Skip("takes 20 s")
+	}
+	f := NewFake()
+	f.GoneOpens = 1000 // found by Windows, but opening it says "no such device"
+	l := NewLink(f, Options{Keepalive: 20 * time.Millisecond, AllowDeviceReset: true})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go l.Run(ctx)
+	// Four waits of 4 s: nothing is repaired while it may just be coming back.
+	time.Sleep(12 * time.Second)
+	f.mu.Lock()
+	r, ri := f.Restarts, f.Reinstalls
+	f.mu.Unlock()
+	if r != 0 || ri != 0 {
+		t.Fatalf("repaired a screen that was re-enumerating: %d restarts, %d reinstalls", r, ri)
+	}
+	if d := l.Stats().DropOffs; d != 0 {
+		t.Fatalf("%d drop-offs counted for failed opens", d)
+	}
+	// It never comes back: the normal repairs take over.
+	waitFor(t, "device restart", 10*time.Second, func() bool {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return f.Restarts >= 1
+	})
+	waitFor(t, "streaming", 10*time.Second, func() bool { return l.Status().State == StateStreaming })
 }

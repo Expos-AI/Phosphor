@@ -4,6 +4,7 @@ package render
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -127,7 +128,8 @@ func Load(dir string) (*Theme, error) {
 	return &t, nil
 }
 
-// Save writes theme.json atomically.
+// Save writes theme.json atomically. Each save gets its own temp file, so
+// two overlapping saves can't interleave their bytes.
 func (t *Theme) Save() error {
 	if t.Dir == "" {
 		return fmt.Errorf("theme has no folder")
@@ -139,32 +141,85 @@ func (t *Theme) Save() error {
 	if err != nil {
 		return err
 	}
-	tmp := filepath.Join(t.Dir, "theme.json.tmp")
-	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+	f, err := os.CreateTemp(t.Dir, "theme.json.*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, filepath.Join(t.Dir, "theme.json"))
+	tmp := f.Name()
+	_, err = f.Write(b)
+	if err == nil {
+		err = f.Sync()
+	}
+	_ = f.Chmod(0o644) // CreateTemp makes it 0600
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp, filepath.Join(t.Dir, "theme.json"))
+	}
+	if err != nil {
+		os.Remove(tmp)
+	}
+	return err
 }
 
-// Normalize fills defaults so a hand-edited theme still renders.
 // Limits for themes, which can come from anyone (theme zips). They are far
 // above anything a real theme uses; they stop a crafted file from making the
 // renderer allocate gigabytes or spin on millions of widgets.
 const (
 	MaxThemeJSON   = 4 << 20
+	minThemeSide   = 64 // a 1x1 design would scale every size by the panel width
 	maxThemeSide   = 2048
 	maxWidgets     = 256
 	maxWidgetValue = 4096 // size, glow, thickness, radius, width, height
-	maxCount       = 2000 // grid lines, sun bands, warp stars, graph history
+	maxCount       = 2000 // sun bands, warp stars, graph history
+	maxGridLines   = 256  // every grid line is a fill over the whole layer
+	maxSegments    = 360
+	maxSweep       = 360
+	maxAngle       = 1e6  // start angle, gradient direction
+	maxRate        = 1000 // spin, rotate, speed
+	maxSensorRange = 1e12 // min, max, warn
+	maxText        = 512  // runes: text, suffix, clock format
+	maxName        = 128  // runes: names, ids, fonts, colours, sensor keys
+	maxStops       = 32
 )
 
+// The kinds the renderer draws (drawWidget, background). A widget of any
+// other kind is dropped; it would draw nothing anyway.
+var widgetKinds = map[string]bool{
+	"text": true, "sensor": true, "clock": true, "bar": true, "ring": true, "graph": true, "rect": true,
+	"image": true, "sun": true, "grid": true, "scanlines": true, "brackets": true, "rain": true, "warp": true,
+}
+
+var backgroundKinds = map[string]bool{"color": true, "gradient": true, "image": true, "gif": true, "video": true, "screen": true}
+
+// clampF also turns NaN and ±Inf into 0.
 func clampF(v *float64, lo, hi float64) {
-	if *v != *v { // NaN
+	if math.IsNaN(*v) || math.IsInf(*v, 0) {
 		*v = 0
 	}
 	*v = max(lo, min(hi, *v))
 }
 
+func clampI(v *int, lo, hi int) { *v = max(lo, min(hi, *v)) }
+
+// capStr cuts s to at most n runes.
+func capStr(s *string, n int) {
+	if len(*s) <= n {
+		return
+	}
+	i := 0
+	for j := range *s {
+		if i == n {
+			*s = (*s)[:j]
+			return
+		}
+		i++
+	}
+}
+
+// Normalize fills defaults so a hand-edited theme still renders, and brings
+// every value into a range the renderer can draw.
 func (t *Theme) Normalize() {
 	if t.Width <= 0 {
 		t.Width = 480
@@ -172,22 +227,64 @@ func (t *Theme) Normalize() {
 	if t.Height <= 0 {
 		t.Height = 480
 	}
-	t.Width, t.Height = min(t.Width, maxThemeSide), min(t.Height, maxThemeSide)
-	if len(t.Widgets) > maxWidgets {
-		t.Widgets = t.Widgets[:maxWidgets]
+	clampI(&t.Width, minThemeSide, maxThemeSide)
+	clampI(&t.Height, minThemeSide, maxThemeSide)
+	capStr(&t.Name, maxName)
+	keep := t.Widgets[:0]
+	for i := range t.Widgets {
+		if widgetKinds[t.Widgets[i].Kind] && len(keep) < maxWidgets {
+			keep = append(keep, t.Widgets[i])
+		}
 	}
-	if t.Background.Kind == "" {
-		t.Background.Kind = "color"
+	clear(t.Widgets[len(keep):]) // dropped widgets may hold megabytes of text
+	t.Widgets = keep
+	b := &t.Background
+	if !backgroundKinds[b.Kind] {
+		b.Kind = "color"
 	}
-	if t.Background.Color == "" {
-		t.Background.Color = "#0b0f17"
+	if b.Color == "" {
+		b.Color = "#0b0f17"
 	}
-	if t.Background.Fit == "" {
-		t.Background.Fit = "cover"
+	if b.Fit == "" {
+		b.Fit = "cover"
 	}
+	for _, s := range []*string{&b.Color, &b.Color2, &b.Media, &b.Fit} {
+		capStr(s, maxName)
+	}
+	clampF(&b.Angle, -maxAngle, maxAngle)
+	clampF(&b.Dim, 0, 1)
+	clampI(&b.Screen.X, -65536, 65536)
+	clampI(&b.Screen.Y, -65536, 65536)
+	clampI(&b.Screen.W, 0, maxImageSide)
+	clampI(&b.Screen.H, 0, maxImageSide)
 	seen := map[string]bool{}
 	for i := range t.Widgets {
 		w := &t.Widgets[i]
+		for _, s := range []*string{&w.Text, &w.Suffix, &w.Format} {
+			capStr(s, maxText)
+		}
+		for _, s := range []*string{&w.ID, &w.Name, &w.Font, &w.Color, &w.Color2, &w.Color3, &w.Align, &w.Sensor, &w.Unit, &w.Media} {
+			capStr(s, maxName)
+		}
+		if len(w.Gradient) > maxStops {
+			w.Gradient = w.Gradient[:maxStops]
+		}
+		for j := range w.Gradient {
+			capStr(&w.Gradient[j], maxName)
+		}
+		// NaN and Inf go first, so the defaults below see plain numbers.
+		for _, f := range []*float64{&w.X, &w.Y, &w.W, &w.H, &w.Size, &w.Glow, &w.Thickness, &w.Radius, &w.Chroma, &w.Gap} {
+			clampF(f, -maxWidgetValue, maxWidgetValue)
+		}
+		for _, f := range []*float64{&w.Min, &w.Max, &w.Warn} {
+			clampF(f, -maxSensorRange, maxSensorRange)
+		}
+		for _, f := range []*float64{&w.Spin, &w.Rotate, &w.Speed} {
+			clampF(f, -maxRate, maxRate)
+		}
+		clampF(&w.Opacity, 0, 1)
+		clampF(&w.StartAngle, -maxAngle, maxAngle)
+		clampF(&w.Sweep, -maxSweep, maxSweep)
 		if w.ID == "" || seen[w.ID] {
 			w.ID = fmt.Sprintf("w%d", i+1)
 			for seen[w.ID] {
@@ -235,21 +332,53 @@ func (t *Theme) Normalize() {
 		for _, f := range []*float64{&w.Size, &w.Glow, &w.Thickness, &w.Radius} {
 			clampF(f, 0, maxWidgetValue)
 		}
-		clampF(&w.W, -maxWidgetValue, maxWidgetValue)
-		clampF(&w.H, -maxWidgetValue, maxWidgetValue)
-		clampF(&w.X, -maxWidgetValue, maxWidgetValue)
-		clampF(&w.Y, -maxWidgetValue, maxWidgetValue)
-		w.Count = max(0, min(w.Count, maxCount))
-		w.History = max(0, min(w.History, maxCount))
+		clampI(&w.Count, 0, maxCount)
+		if w.Kind == "grid" {
+			clampI(&w.Count, 0, maxGridLines)
+		}
+		clampI(&w.History, 0, maxCount)
+		clampI(&w.Segments, 0, maxSegments)
+		clampI(&w.Decimals, 0, 3) // sensorText shows at most 3
 	}
 }
 
-// SafeMediaPath resolves a media name inside the theme dir, refusing escapes.
+// Media a theme may name: what the image decoders and ffmpeg are given (the
+// same list the upload and import handlers accept).
+var mediaExts = map[string]bool{".png": true, ".jpg": true, ".jpeg": true, ".gif": true, ".webp": true,
+	".mp4": true, ".mov": true, ".webm": true, ".mkv": true, ".avi": true}
+
+// SafeMediaPath resolves a media name inside the theme dir. It refuses
+// anything that isn't a plain media file name: paths, drive or stream
+// colons, names Windows maps to devices (CON, NUL, COM1...) or silently
+// rewrites (trailing dots and spaces), and other file types.
 func (t *Theme) SafeMediaPath(name string) (string, bool) {
-	if name == "" || t.Dir == "" || strings.ContainsAny(name, `/\`) || strings.Contains(name, "..") {
+	if t.Dir == "" || !safeMediaName(name) {
 		return "", false
 	}
 	return filepath.Join(t.Dir, name), true
+}
+
+func safeMediaName(name string) bool {
+	if name == "" || len(name) > 255 || strings.ContainsAny(name, `/\:*?"<>|`) || strings.Contains(name, "..") ||
+		strings.TrimRight(name, ". ") != name || !mediaExts[strings.ToLower(filepath.Ext(name))] {
+		return false
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	// Windows resolves a device name whatever follows the first dot.
+	stem, _, _ := strings.Cut(name, ".")
+	stem = strings.ToUpper(strings.TrimRight(stem, " "))
+	switch stem {
+	case "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$":
+		return false
+	}
+	if r := []rune(stem); len(r) == 4 && (stem[:3] == "COM" || stem[:3] == "LPT") && strings.ContainsRune("0123456789¹²³", r[3]) {
+		return false
+	}
+	return true
 }
 
 // Clone deep-copies a theme.

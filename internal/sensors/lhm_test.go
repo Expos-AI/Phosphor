@@ -32,3 +32,19 @@ func TestMapLHMPicksDiscreteGPUAndRyzenTemp(t *testing.T) {
 		t.Error("raw sensors should be exposed too")
 	}
 }
+
+func TestParseRowsToleratesNonFinite(t *testing.T) {
+	rows, err := parseRows(`[{"id":"/a","n":"A","h":"H","ht":"Cpu","t":"Temperature","v":41.5},{"id":"/b","n":"B","v":NaN},{"id":"/c","n":"C","v": -Infinity},{"id":"/d","n":"D","v":Infinity},{"id":"/e","n":"E"},{"id":"/f","n":"F","v":0}]`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 || rows[0].ID != "/a" || rows[0].Value != 41.5 || rows[0].HWType != "Cpu" || rows[1].ID != "/f" || rows[1].Value != 0 {
+		t.Fatalf("rows %+v", rows)
+	}
+	if rows, err := parseRows("[]"); err != nil || len(rows) != 0 {
+		t.Fatalf("empty list: %v %v", rows, err)
+	}
+	if _, err := parseRows("WARNING: something"); err == nil {
+		t.Fatal("a non-JSON line should be an error")
+	}
+}

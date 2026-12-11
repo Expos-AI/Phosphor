@@ -7,6 +7,8 @@ import (
 	"math"
 	"sync"
 	"time"
+
+	"github.com/Expos-AI/phosphor/internal/logx"
 )
 
 // ---- NZXT Kraken (Z3, 2023, 2023 Elite, 2024 Elite RGB, 2024 Plus) ----
@@ -106,14 +108,21 @@ func (k kraken) Handshake(t Transport, m *Model) (Profile, error) {
 	if len(r) > 0x13 {
 		st.fw = [3]byte{r[0x11], r[0x12], r[0x13]}
 	}
-	// Read the current orientation so setting full brightness keeps it.
-	orient := byte(0)
-	if err := krakenWrite(t, 0x30, 0x01); err == nil {
-		if r, err := krakenReadUntil(t, 0x31, 0x01); err == nil && len(r) > 0x1A {
-			orient = r[0x1A]
-		}
+	// Read the current orientation so setting full brightness keeps it. The
+	// two travel in one command, so when the read fails the brightness is
+	// left alone rather than the stored rotation reset to 0.
+	err = krakenWrite(t, 0x30, 0x01)
+	if err == nil {
+		r, err = krakenReadUntil(t, 0x31, 0x01)
 	}
-	_ = krakenWrite(t, 0x30, 0x02, 0x01, 100, 0x00, 0x00, 0x01, orient)
+	if err == nil && len(r) <= 0x1A {
+		err = fmt.Errorf("short reply (%d bytes)", len(r))
+	}
+	if err != nil {
+		logx.Debug("kraken: reading the orientation: %v; leaving brightness as it is", err)
+	} else if err := krakenWrite(t, 0x30, 0x02, 0x01, 100, 0x00, 0x00, 0x01, r[0x1A]); err != nil {
+		logx.Debug("kraken: setting brightness: %v", err)
+	}
 
 	if st.mode == krakenAuto {
 		if st.fw[0] == 2 {

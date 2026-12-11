@@ -16,8 +16,8 @@ import (
 )
 
 // The app used to be called FrostPanel. These carry an existing install over
-// so a user who swaps the exe keeps their settings, themes, sensor library
-// and Start-with-Windows task.
+// so a user who swaps the exe keeps their settings, themes and
+// Start-with-Windows task.
 
 const legacyName = "FrostPanel"
 
@@ -37,48 +37,78 @@ func stopLegacyInstance() {
 }
 
 // migrateDataDir moves %APPDATA%\FrostPanel to %APPDATA%\Phosphor the first
-// time Phosphor runs. Returns true if anything was migrated.
-func migrateDataDir(dataDir string) bool {
+// time Phosphor runs and reports whether it did. When that fails nothing is
+// left half-copied: the user chooses between another try and a fresh start
+// (which leaves the old folder alone).
+func migrateDataDir(dataDir string) (bool, error) {
 	if _, err := os.Stat(dataDir); err == nil {
-		return false
+		return false, nil
 	}
 	old := filepath.Join(filepath.Dir(dataDir), legacyName)
 	if st, err := os.Stat(old); err != nil || !st.IsDir() {
-		return false
+		return false, nil
 	}
-	stopLegacyInstance()
-	time.Sleep(300 * time.Millisecond)
-	if err := os.Rename(old, dataDir); err == nil {
-		return true
+	for {
+		stopLegacyInstance()
+		time.Sleep(300 * time.Millisecond)
+		if err := os.Rename(old, dataDir); err == nil {
+			return true, nil
+		}
+		// Something still holds a file: copy instead and leave the old folder.
+		err := copyTree(old, dataDir)
+		if err == nil {
+			return true, nil
+		}
+		// A partial copy would pass for a finished one at the next start.
+		_ = os.RemoveAll(dataDir)
+		if !askYesNo("Phosphor", "Your FrostPanel settings and themes couldn't be carried over:\n\n"+err.Error()+
+			"\n\nTry again? No starts Phosphor with fresh settings; the FrostPanel folder stays where it is ("+old+").") {
+			return false, err
+		}
 	}
-	// Something still holds a file: copy instead and leave the old folder.
-	_ = copyTree(old, dataDir)
-	return true
 }
 
+// copyTree stops at the first error. The sensor library (lhm) is left
+// behind: it is only loaded from the protected folder now, where setup puts
+// a fresh copy.
 func copyTree(src, dst string) error {
 	return filepath.Walk(src, func(p string, info os.FileInfo, err error) error {
 		if err != nil {
-			return nil
+			return err
 		}
-		rel, _ := filepath.Rel(src, p)
+		rel, err := filepath.Rel(src, p)
+		if err != nil {
+			return err
+		}
 		target := filepath.Join(dst, rel)
 		if info.IsDir() {
+			// Not the sensor library (only loaded from the protected folder
+			// now), nor the browser profile and logs, which the old program
+			// may still hold open and nobody needs.
+			if strings.EqualFold(rel, "lhm") || strings.EqualFold(rel, "webview") || strings.EqualFold(rel, "logs") {
+				return filepath.SkipDir
+			}
 			return os.MkdirAll(target, 0o755)
 		}
-		in, err := os.Open(p)
-		if err != nil {
-			return nil
-		}
-		defer in.Close()
-		out, err := os.Create(target)
-		if err != nil {
-			return nil
-		}
-		defer out.Close()
-		_, _ = io.Copy(out, in)
-		return nil
+		return copyFile(p, target)
 	})
+}
+
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(out, in)
+	if cerr := out.Close(); err == nil {
+		err = cerr
+	}
+	return err
 }
 
 // migrateSettings fixes paths that still point into the old folder and moves

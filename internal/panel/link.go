@@ -62,6 +62,46 @@ type Transport interface {
 	Close() error
 }
 
+// Select limits a backend to one device (vid/pid non-zero), or, with vid 0,
+// to every device that isn't opt-in.
+func Select(b Backend, vid, pid uint16) Backend {
+	return SelectFunc(b, func(m *Model) bool {
+		if vid != 0 {
+			return m.VID == vid && m.PID == pid
+		}
+		return !m.OptIn
+	})
+}
+
+// SelectFunc limits a backend to the models keep accepts. One Link drives
+// one screen, so an app driving several gives each Link its own selection.
+// keep is called on every Find and may change its answer over time.
+func SelectFunc(b Backend, keep func(*Model) bool) Backend { return selectBackend{b, keep} }
+
+type selectBackend struct {
+	Backend
+	keep func(*Model) bool
+}
+
+func (s selectBackend) Find() ([]DeviceRef, error) {
+	refs, err := s.Backend.Find()
+	out := refs[:0:0]
+	for _, r := range refs {
+		if r.Model != nil && s.keep(r.Model) {
+			out = append(out, r)
+		}
+	}
+	return out, err
+}
+
+// FailedPorts passes through to the wrapped backend when it has it.
+func (s selectBackend) FailedPorts() ([]DeviceRef, error) {
+	if f, ok := s.Backend.(interface{ FailedPorts() ([]DeviceRef, error) }); ok {
+		return f.FailedPorts()
+	}
+	return nil, nil
+}
+
 // Backend finds, opens and (if allowed) power-cycles panels.
 type Backend interface {
 	Find() ([]DeviceRef, error)
@@ -145,6 +185,9 @@ var ErrBusy = errors.New("device busy")
 // disconnect).
 var ErrGone = errors.New("device dropped off USB")
 
+// errClosed is what a transport returns once it has been closed.
+var errClosed = errors.New("closed")
+
 // repairBudget keeps the watchdog from hammering a device. Repeated
 // restarts and reinstalls in quick succession can push a struggling
 // controller into a full lockup ("Port Reset Failed"), so they are spaced
@@ -211,11 +254,14 @@ type Link struct {
 	paused   bool
 	kick     chan struct{} // drop the session and reconnect
 	nudge    chan struct{} // cut a wait short (device arrived); never ends a session
+	nudgedAt time.Time     // when nudge was last sent
 	curDev   string        // instance id of the open session's device
 	onConn   func(Profile)
 	win      ring // write times and sizes, for FPS/KBps
 	lat      [256]time.Duration
 	latN     int
+
+	staleNudge time.Duration // a nudge older than this no longer cuts a wait short
 }
 
 // ring keeps the last 256 writes without allocating.
@@ -244,6 +290,8 @@ func NewLink(be Backend, opts Options) *Link {
 		kick:     make(chan struct{}, 1),
 		nudge:    make(chan struct{}, 1),
 		status:   Status{State: StateSearching, Since: time.Now()},
+
+		staleNudge: 5 * time.Second,
 	}
 }
 
@@ -292,6 +340,9 @@ func (l *Link) Submit(payload []byte, gen uint64) {
 // another program may have let go of the screen). A healthy session is left
 // alone.
 func (l *Link) Nudge() {
+	l.mu.Lock()
+	l.nudgedAt = time.Now()
+	l.mu.Unlock()
 	select {
 	case l.nudge <- struct{}{}:
 	default:
@@ -412,15 +463,20 @@ func (l *Link) Status() Status {
 
 func (l *Link) setState(st State, dev string) {
 	l.mu.Lock()
-	if l.status.State != st {
+	prev := l.status.State
+	if prev != st {
 		l.status.Since = time.Now()
-		logx.Info("panel: %s -> %s %s", l.status.State, st, dev)
 	}
 	l.status.State = st
 	if dev != "" || st == StateSearching {
 		l.status.Device = dev
 	}
 	l.mu.Unlock()
+	// Logged after unlocking: the logger writes to disk, and Submit (render
+	// loop) and Status (UI) wait on this mutex.
+	if prev != st {
+		logx.Info("panel: %s -> %s %s", prev, st, dev)
+	}
 }
 
 func (l *Link) noteError(err error) {
@@ -540,6 +596,7 @@ func (l *Link) Run(ctx context.Context) {
 		}
 		l.noteError(err)
 		logx.Warn("panel: session ended: %v", err)
+		l.dropStaleNudge()
 		l.mu.Lock()
 		l.status.Recoveries++
 		allowReset := l.opts.AllowDeviceReset && ref.repairable()
@@ -567,7 +624,9 @@ func (l *Link) Run(ctx context.Context) {
 				logx.Warn("panel: %s is using the screen; waiting instead of repairing the device", blocker)
 				blockedNoted = blocker
 			}
-			l.noteError(fmt.Errorf("%s is using the screen", blocker))
+			// Keep the real cause visible: "access denied" is also what a
+			// driver in a bad state answers.
+			l.noteError(fmt.Errorf("%s is using the screen (%v)", blocker, err))
 			l.mu.Lock()
 			l.stats.BusyWaits++
 			l.mu.Unlock()
@@ -581,13 +640,25 @@ func (l *Link) Run(ctx context.Context) {
 		}
 		blockedNoted = ""
 
+		var fe *failErr
+		opening := errors.As(err, &fe) && fe.open
 		if errors.Is(err, ErrGone) {
+			// An open that fails with "no such device" counts like a drop:
+			// the screen is between leaving the bus and coming back. Both
+			// share the same four waits, so a controller that is really hung
+			// reaches the repairs below at most 16 s later.
 			goneInARow++
-			l.mu.Lock()
-			l.stats.DropOffs++
-			l.mu.Unlock()
+			if !opening {
+				l.mu.Lock()
+				l.stats.DropOffs++
+				l.mu.Unlock()
+			}
 			if goneInARow <= 4 {
-				logx.Info("panel: the screen dropped off USB by itself; waiting for it to come back")
+				if opening {
+					logx.Info("panel: the screen isn't back on USB yet; waiting for it")
+				} else {
+					logx.Info("panel: the screen dropped off USB by itself; waiting for it to come back")
+				}
 				if !l.wait(ctx, 4*time.Second) {
 					return
 				}
@@ -599,8 +670,7 @@ func (l *Link) Run(ctx context.Context) {
 		// Escalation: plain reconnects first; if the panel keeps failing,
 		// restart its device node, then reinstall it. Both are spaced out
 		// and capped (see repairBudget).
-		var fe *failErr
-		repeated := errors.As(err, &fe) && fe.attempt >= 2
+		repeated := fe != nil && fe.attempt >= 2
 		now := time.Now()
 		if allowReset && (repeated || backoff >= 4*time.Second) {
 			repaired := false
@@ -647,6 +717,7 @@ func (l *Link) Run(ctx context.Context) {
 type failErr struct {
 	attempt int
 	err     error
+	open    bool // the device couldn't be opened at all
 }
 
 func (f *failErr) Error() string { return f.err.Error() }
@@ -655,29 +726,36 @@ func (f *failErr) Unwrap() error { return f.err }
 // session opens the panel, handshakes, and streams until something breaks.
 // It returns nil only when asked to reconnect (kick) or pause.
 func (l *Link) session(ctx context.Context, ref DeviceRef) error {
+	// A kick sent before this point asked for a fresh connection, and that is
+	// what the open below gives it, so it is dropped here: left in the
+	// channel it would tear down the session that is about to connect (the
+	// resume kick did, and OnConnect fired twice). A kick that arrives from
+	// here on is never lost: it interrupts the handshake or ends the stream,
+	// once. SetPaused sets its flag before it kicks, so checking the flag
+	// after the drain can't miss a pause either.
+	select {
+	case <-l.kick:
+	default:
+	}
+	if l.isPaused() {
+		return nil
+	}
 	l.setState(StateConnecting, ref.InstanceID)
 	t, err := l.be.Open(ref)
 	if err != nil {
-		return &failErr{2, fmt.Errorf("open: %w", err)}
+		return &failErr{attempt: 2, err: fmt.Errorf("open: %w", err), open: true}
+	}
+	drv := ref.driver()
+	prof, ok, err := l.handshake(ctx, t, drv, ref)
+	if !ok {
+		return nil // interrupted; handshake closed the transport
 	}
 	defer t.Close()
-	drv := ref.driver()
 	if se, ok := drv.(sessionEnder); ok {
 		defer se.End(t)
 	}
-
-	var prof Profile
-	for attempt := 1; ; attempt++ {
-		prof, err = drv.Handshake(t, ref.Model)
-		if err == nil {
-			break
-		}
-		logx.Warn("panel: handshake attempt %d: %v", attempt, err)
-		if attempt == 3 {
-			return &failErr{attempt, fmt.Errorf("handshake: %w", err)}
-		}
-		_ = t.ResetPipes()
-		time.Sleep(300 * time.Millisecond)
+	if err != nil {
+		return err
 	}
 	if prof.Vendor == "" && ref.Model != nil {
 		prof.Vendor = ref.Model.Vendor
@@ -705,6 +783,12 @@ func (l *Link) session(ctx context.Context, ref DeviceRef) error {
 		cb(prof)
 	}
 	l.setState(StateStreaming, ref.InstanceID)
+	// A nudge from before now ("a device arrived") was about this connection;
+	// kept, it would cut short the first wait after the next failure.
+	select {
+	case <-l.nudge:
+	default:
+	}
 
 	ka := l.opts.Keepalive
 	if d := drv.Keepalive(); d > 0 {
@@ -730,7 +814,7 @@ func (l *Link) session(ctx context.Context, ref DeviceRef) error {
 			if hi := l.healthInterval(); hi > 0 && time.Since(lastHealth) >= hi {
 				lastHealth = time.Now()
 				if err := drv.Check(t, prof); err != nil {
-					return &failErr{1, fmt.Errorf("health check: panel stopped answering: %w", err)}
+					return &failErr{attempt: 1, err: fmt.Errorf("health check: panel stopped answering: %w", err)}
 				}
 				logx.Debug("panel: health check ok")
 			}
@@ -765,9 +849,114 @@ func (l *Link) session(ctx context.Context, ref DeviceRef) error {
 				_ = t.ResetPipes()
 				continue
 			}
-			return &failErr{writeFails, fmt.Errorf("write: %w", err)}
+			return &failErr{attempt: writeFails, err: fmt.Errorf("write: %w", err)}
 		}
 		writeFails = 0
+	}
+}
+
+// handshake runs the driver's handshake (up to three attempts) on its own
+// goroutine, so a cancelled context, a kick or a pause doesn't have to wait
+// for it: a booting SCSI panel can take a minute. ok is false when it was
+// interrupted; the transport is then closed, or being closed, and must not be
+// used.
+func (l *Link) handshake(ctx context.Context, t Transport, drv Driver, ref DeviceRef) (prof Profile, ok bool, err error) {
+	type result struct {
+		prof Profile
+		err  error
+	}
+	done := make(chan result, 1)
+	stop := make(chan struct{})
+	stopped := func() bool {
+		select {
+		case <-stop:
+			return true
+		default:
+			return false
+		}
+	}
+	end := func() {
+		if se, ok := drv.(sessionEnder); ok {
+			se.End(t)
+		}
+	}
+	go func() {
+		var r result
+		for attempt := 1; ; attempt++ {
+			r.prof, r.err = drv.Handshake(t, ref.Model)
+			if r.err == nil || stopped() {
+				break
+			}
+			logx.Warn("panel: handshake attempt %d: %v", attempt, r.err)
+			if attempt == 3 {
+				r.err = &failErr{attempt: attempt, err: fmt.Errorf("handshake: %w", r.err)}
+				break
+			}
+			_ = t.ResetPipes()
+			select {
+			case <-stop:
+			case <-time.After(300 * time.Millisecond):
+			}
+			if stopped() {
+				break
+			}
+		}
+		if stopped() {
+			end() // nobody will use what the driver kept for this transport
+		}
+		done <- r
+	}()
+
+	why := ""
+	select {
+	case r := <-done:
+		return r.prof, true, r.err
+	case <-ctx.Done():
+		why = "shutting down"
+	case <-l.kick:
+		why = "reconnect or pause requested"
+	}
+	logx.Info("panel: connecting interrupted (%s)", why)
+	close(stop)
+	// Closing is what unblocks the handshake's I/O, and a closed transport
+	// refuses everything after it, so the goroutine above can't reach the
+	// device once the next attempt has it. This is the only Close on this
+	// path. It runs on its own goroutine because a transport that can't
+	// abort a transfer (libusb0, a SCSI command the drive won't cancel) only
+	// closes when that transfer times out.
+	closed := make(chan struct{})
+	go func() {
+		_ = t.Close()
+		close(closed)
+	}()
+	limit := time.NewTimer(3 * time.Second)
+	defer limit.Stop()
+	for done != nil || closed != nil {
+		select {
+		case <-done:
+			done = nil
+			end()
+		case <-closed:
+			closed = nil
+		case <-limit.C:
+			logx.Warn("panel: the interrupted handshake is still waiting on the device; leaving it to time out")
+			return Profile{}, false, nil
+		}
+	}
+	return Profile{}, false, nil
+}
+
+// dropStaleNudge forgets a nudge sent long before the session ended: it was
+// about some other device arriving back then, not about this failure.
+func (l *Link) dropStaleNudge() {
+	l.mu.Lock()
+	stale := time.Since(l.nudgedAt) > l.staleNudge
+	l.mu.Unlock()
+	if stale {
+		select {
+		case <-l.nudge:
+		default:
+		}
 	}
 }
 

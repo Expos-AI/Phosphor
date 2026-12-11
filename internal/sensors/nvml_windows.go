@@ -7,12 +7,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sync"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 
 	"github.com/Expos-AI/phosphor/internal/logx"
+	"github.com/Expos-AI/phosphor/internal/secdir"
 )
 
 // NVML reads NVIDIA GPU sensors through nvml.dll, the user-mode management
@@ -26,8 +28,13 @@ type NVML struct {
 	mu     sync.Mutex
 	status string
 	ok     bool
-	devs   []uintptr
-	name   string
+	nvmlLib
+}
+
+// nvmlLib is the loaded library and the GPUs it found.
+type nvmlLib struct {
+	devs []uintptr
+	name string
 
 	init, shutdown, count, handle, temp, util, clock, power, fan, mem, devName *windows.LazyProc
 }
@@ -41,14 +48,16 @@ func (n *NVML) Status() string { n.mu.Lock(); defer n.mu.Unlock(); return n.stat
 const nvmlSuccess = 0
 
 func nvmlPath() string {
-	// The driver puts nvml.dll in System32; older drivers used NVSMI.
-	sys := filepath.Join(os.Getenv("WINDIR"), "System32", "nvml.dll")
+	// The driver puts nvml.dll in System32; older drivers used NVSMI. Both
+	// folders are asked from Windows, not read from %WINDIR% and friends: the
+	// user's own environment can set those.
+	sys := secdir.System("nvml.dll")
 	if _, err := os.Stat(sys); err == nil {
 		return sys
 	}
-	if pf := os.Getenv("ProgramW6432"); pf != "" {
+	if pf, err := windows.KnownFolderPath(windows.FOLDERID_ProgramFiles, 0); err == nil {
 		p := filepath.Join(pf, "NVIDIA Corporation", "NVSMI", "nvml.dll")
-		if _, err := os.Stat(p); err == nil {
+		if _, err := os.Stat(p); err == nil && secdir.Trusted(p) {
 			return p
 		}
 	}
@@ -65,19 +74,42 @@ func (n *NVML) Start(ctx context.Context) error {
 	return nil
 }
 
+// start loads and initialises NVML without holding the mutex: Poll and
+// Status take it on every tick, and a slow or hung nvmlInit must not stall
+// the hub. Until the result is published they report "starting".
 func (n *NVML) start(ctx context.Context) {
+	defer func() {
+		if r := recover(); r != nil {
+			logx.Error("sensors: NVML start crashed: %v\n%s", r, debug.Stack())
+			n.mu.Lock()
+			n.ok, n.status = false, fmt.Sprintf("error: %v", r)
+			n.mu.Unlock()
+		}
+	}()
+	lib, status, ok := loadNVML()
+	n.mu.Lock()
+	n.nvmlLib, n.status, n.ok = lib, status, ok
+	n.mu.Unlock()
+	if !ok {
+		return
+	}
+	logx.Info("sensors: NVML found %d NVIDIA GPU(s) %s", len(lib.devs), lib.name)
+	<-ctx.Done()
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	n.ok = false
+	n.shutdown.Call()
+}
+
+func loadNVML() (n nvmlLib, status string, ok bool) {
 	p := nvmlPath()
 	if p == "" {
-		n.status = "no NVIDIA driver found"
-		return
+		return n, "no NVIDIA driver found", false
 	}
 	// Absolute path only: never let the DLL search order pick up a planted copy.
 	dll := windows.NewLazyDLL(p)
 	if err := dll.Load(); err != nil {
-		n.status = "nvml.dll could not be loaded: " + err.Error()
-		return
+		return n, "nvml.dll could not be loaded: " + err.Error(), false
 	}
 	n.init = dll.NewProc("nvmlInit_v2")
 	n.shutdown = dll.NewProc("nvmlShutdown")
@@ -92,19 +124,16 @@ func (n *NVML) start(ctx context.Context) {
 	n.devName = dll.NewProc("nvmlDeviceGetName")
 	for _, p := range []*windows.LazyProc{n.init, n.shutdown, n.count, n.handle, n.temp} {
 		if p.Find() != nil {
-			n.status = "nvml.dll is missing " + p.Name
-			return
+			return n, "nvml.dll is missing " + p.Name, false
 		}
 	}
 	if r, _, _ := n.init.Call(); r != nvmlSuccess {
-		n.status = fmt.Sprintf("NVML init failed (code %d)", r)
-		return
+		return n, fmt.Sprintf("NVML init failed (code %d)", r), false
 	}
 	var cnt uint32
 	if r, _, _ := n.count.Call(uintptr(unsafe.Pointer(&cnt))); r != nvmlSuccess || cnt == 0 {
-		n.status = "no NVIDIA GPU"
 		n.shutdown.Call()
-		return
+		return n, "no NVIDIA GPU", false
 	}
 	for i := uint32(0); i < cnt; i++ {
 		var h uintptr
@@ -113,9 +142,8 @@ func (n *NVML) start(ctx context.Context) {
 		}
 	}
 	if len(n.devs) == 0 {
-		n.status = "no NVIDIA GPU"
 		n.shutdown.Call()
-		return
+		return n, "no NVIDIA GPU", false
 	}
 	if n.devName.Find() == nil {
 		buf := make([]byte, 96)
@@ -123,21 +151,10 @@ func (n *NVML) start(ctx context.Context) {
 			n.name = windows.ByteSliceToString(buf)
 		}
 	}
-	n.ok = true
-	n.status = "ok"
 	if n.name != "" {
-		n.status = "ok (" + n.name + ")"
+		return n, "ok (" + n.name + ")", true
 	}
-	logx.Info("sensors: NVML found %d NVIDIA GPU(s) %s", len(n.devs), n.name)
-	go func() {
-		<-ctx.Done()
-		n.mu.Lock()
-		defer n.mu.Unlock()
-		if n.ok {
-			n.ok = false
-			n.shutdown.Call()
-		}
-	}()
+	return n, "ok", true
 }
 
 func (n *NVML) Poll() []Reading {

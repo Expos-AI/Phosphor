@@ -5,8 +5,10 @@ package panel
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -103,6 +105,10 @@ type scsiTransport struct {
 	h    windows.Handle
 	mcn  windows.Handle // no-access handle holding Windows' media polling off
 	bufs map[int][]byte
+
+	closeMu sync.Mutex  // one Close at a time
+	shut    bool        // Close has finished (under closeMu)
+	closing atomic.Bool // Close has started: no new commands
 }
 
 func openSCSI(path string) (*scsiTransport, error) {
@@ -113,10 +119,10 @@ func openSCSI(path string) (*scsiTransport, error) {
 	h, err := windows.CreateFile(p, windows.GENERIC_READ|windows.GENERIC_WRITE,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING, 0, 0)
 	if err != nil {
-		if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		if errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
 			return nil, fmt.Errorf("Windows denied access to the screen's drive; TRCC may hold it (%w): %w", ErrBusy, err)
 		}
-		return nil, fmt.Errorf("open drive: %w", err)
+		return nil, wrapGoneOpen("open drive", err)
 	}
 	t := &scsiTransport{h: h, bufs: map[int][]byte{}}
 	// Stop Windows asking the "drive" for media once a second; those polls
@@ -146,6 +152,9 @@ func (t *scsiTransport) buffer(n int) []byte {
 }
 
 func (t *scsiTransport) pass(cdb []byte, buf []byte, dir uint8, timeout time.Duration) error {
+	if t.h == 0 || t.closing.Load() {
+		return errClosed
+	}
 	var w sptdWithSense
 	w.s.Length = uint16(unsafe.Sizeof(w.s))
 	w.s.CdbLength = uint8(min(len(cdb), 16))
@@ -154,7 +163,11 @@ func (t *scsiTransport) pass(cdb []byte, buf []byte, dir uint8, timeout time.Dur
 	w.s.DataTransferLength = uint32(len(buf))
 	w.s.TimeOutValue = uint32(max(1, int(timeout/time.Second)))
 	if len(buf) > 0 {
+		// The structure carries the address as a number, which Go doesn't
+		// track: buf is heap memory (it doesn't move) and is kept alive
+		// until the call is over.
 		w.s.DataBuffer = uintptr(unsafe.Pointer(&buf[0]))
+		defer runtime.KeepAlive(buf)
 	}
 	w.s.SenseInfoOffset = uint32(unsafe.Offsetof(w.sense))
 	copy(w.s.Cdb[:], cdb)
@@ -198,8 +211,21 @@ func (t *scsiTransport) Read(byte, int, time.Duration) ([]byte, error) {
 func (t *scsiTransport) ResetPipes() error { return nil }
 
 func (t *scsiTransport) Close() error {
-	t.mu.Lock()
+	t.closeMu.Lock()
+	defer t.closeMu.Unlock()
+	if t.shut {
+		return nil
+	}
+	// A command in flight holds mu until its timeout (10 s in the
+	// handshake). Ask Windows to cancel it; a drive that doesn't honour that
+	// makes Close wait.
+	t.closing.Store(true)
+	for !t.mu.TryLock() {
+		windows.CancelIoEx(t.h, nil)
+		time.Sleep(10 * time.Millisecond)
+	}
 	defer t.mu.Unlock()
+	t.shut = true
 	if t.mcn != 0 {
 		windows.CloseHandle(t.mcn)
 		t.mcn = 0

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -19,6 +20,7 @@ var (
 	procHidFreePreparsed    = modHID.NewProc("HidD_FreePreparsedData")
 	procHidPGetCaps         = modHID.NewProc("HidP_GetCaps")
 	procHidSetFeature       = modHID.NewProc("HidD_SetFeature")
+	procHidGetFeature       = modHID.NewProc("HidD_GetFeature")
 	procHidFlushQueue       = modHID.NewProc("HidD_FlushQueue")
 )
 
@@ -55,7 +57,12 @@ type hidTransport struct {
 	h        windows.Handle
 	in, out  int // report sizes including the report id byte
 	feat     int
+	page     uint16 // HID usage page and usage of this collection
+	usage    uint16
 	closed   bool
+	closeMu  sync.Mutex  // one Close at a time
+	shut     bool        // Close has finished (under closeMu)
+	closing  atomic.Bool // Close has started: no new transfers
 	rdEvent  windows.Handle
 	wrEvent  windows.Handle
 	pathName string
@@ -99,12 +106,12 @@ func openHIDPath(path string) (*hidTransport, error) {
 		if errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
 			return nil, fmt.Errorf("Windows denied access to the screen; its own software may be holding it (%w): %w", ErrBusy, err)
 		}
-		return nil, fmt.Errorf("open HID: %w", err)
+		return nil, wrapGoneOpen("open HID", err)
 	}
 	var pp uintptr
 	if r, _, e := procHidGetPreparsedData.Call(uintptr(h), uintptr(unsafe.Pointer(&pp))); r == 0 {
 		windows.CloseHandle(h)
-		return nil, fmt.Errorf("HidD_GetPreparsedData: %w", e)
+		return nil, wrapGoneOpen("HidD_GetPreparsedData", e)
 	}
 	var caps hidCaps
 	procHidPGetCaps.Call(pp, uintptr(unsafe.Pointer(&caps)))
@@ -121,6 +128,7 @@ func openHIDPath(path string) (*hidTransport, error) {
 		return nil, fmt.Errorf("CreateEvent: %w", err)
 	}
 	return &hidTransport{h: h, in: int(caps.InputLen), out: int(caps.OutputLen), feat: int(caps.FeatureLen),
+		page: caps.UsagePage, usage: caps.Usage,
 		rdEvent: rd, wrEvent: wr, pathName: path,
 		rdOv: new(windows.Overlapped), wrOv: new(windows.Overlapped)}, nil
 }
@@ -153,8 +161,8 @@ func (t *hidTransport) overlapped(ov *windows.Overlapped, ev windows.Handle, fn 
 func (t *hidTransport) Write(ep byte, data []byte, timeout time.Duration) (int, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.closed {
-		return 0, errors.New("closed")
+	if t.closed || t.closing.Load() {
+		return 0, errClosed
 	}
 	if t.out <= 0 {
 		return 0, errors.New("device has no output report")
@@ -201,8 +209,8 @@ func (t *hidTransport) WriteReports(id byte, data []byte, timeout time.Duration)
 func (t *hidTransport) Read(ep byte, n int, timeout time.Duration) ([]byte, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.closed {
-		return nil, errors.New("closed")
+	if t.closed || t.closing.Load() {
+		return nil, errClosed
 	}
 	if t.in <= 0 {
 		return nil, errors.New("device has no input report")
@@ -221,7 +229,13 @@ func (t *hidTransport) Read(ep byte, n int, timeout time.Duration) ([]byte, erro
 func (t *hidTransport) SetFeature(buf []byte) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.closed || t.closing.Load() {
+		return errClosed
+	}
 	size := max(t.feat, len(buf))
+	if size == 0 {
+		return errors.New("device has no feature report")
+	}
 	b := make([]byte, size)
 	copy(b, buf)
 	if r, _, e := procHidSetFeature.Call(uintptr(t.h), uintptr(unsafe.Pointer(&b[0])), uintptr(size)); r == 0 {
@@ -230,20 +244,45 @@ func (t *hidTransport) SetFeature(buf []byte) error {
 	return nil
 }
 
+func (t *hidTransport) GetFeature(id byte) ([]byte, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed || t.closing.Load() {
+		return nil, errClosed
+	}
+	b := make([]byte, max(t.feat, 2))
+	b[0] = id
+	if r, _, e := procHidGetFeature.Call(uintptr(t.h), uintptr(unsafe.Pointer(&b[0])), uintptr(len(b))); r == 0 {
+		return nil, fmt.Errorf("HidD_GetFeature: %w", e)
+	}
+	return b, nil
+}
+
 func (t *hidTransport) Flush() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	procHidFlushQueue.Call(uintptr(t.h))
+	if !t.closed {
+		procHidFlushQueue.Call(uintptr(t.h))
+	}
 }
 
 func (t *hidTransport) ResetPipes() error { t.Flush(); return nil }
 
 func (t *hidTransport) Close() error {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.closed {
+	t.closeMu.Lock()
+	defer t.closeMu.Unlock()
+	if t.shut {
 		return nil
 	}
+	// A transfer in flight holds mu until its timeout. Cancel it, so that
+	// closing under an interrupted handshake doesn't wait that long.
+	t.closing.Store(true)
+	for !t.mu.TryLock() {
+		windows.CancelIoEx(t.h, nil)
+		time.Sleep(10 * time.Millisecond)
+	}
+	defer t.mu.Unlock()
+	t.shut = true
 	t.closed = true
 	windows.CancelIoEx(t.h, nil)
 	windows.CloseHandle(t.rdEvent)
