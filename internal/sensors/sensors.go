@@ -126,7 +126,7 @@ func (h *Hub) poll(p Provider) (out []Reading) {
 	return out
 }
 
-var groups = []string{"CPU", "GPU", "Memory", "Storage", "Network", "Fans", "Motherboard", "Other"}
+var groups = []string{"CPU", "GPU", "Memory", "Storage", "Network", "Fans", "Motherboard", "Other", "Weather"}
 
 func groupRank(g string) int {
 	for i, x := range groups {

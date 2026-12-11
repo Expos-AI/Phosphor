@@ -191,10 +191,20 @@ func main() {
 	setup.pause = lhm.SetPaused
 	// NVML (NVIDIA's user-mode library) gives GPU readings without admin or
 	// a kernel driver; LHM, listed last, overrides it when it runs.
-	hub := sensors.NewHub(time.Second, sensors.NewBuiltin(), sensors.NewNVML(), lhm)
+	weather := sensors.NewWeather(func() (bool, string) {
+		if a == nil {
+			return false, ""
+		}
+		c := a.Config()
+		return c.WeatherOn, c.WeatherPlace
+	}, "Phosphor/"+app.Version+" (+https://github.com/Expos-AI/Phosphor)")
+	hub := sensors.NewHub(time.Second, sensors.NewBuiltin(), sensors.NewNVML(), lhm, weather)
 	fonts := render.NewFonts(fontDirs()...)
 
 	a, err = app.New(dataDir, link, hub, fonts, plat)
+	if a != nil {
+		a.Weather = weather
+	}
 	if err == nil && crashed {
 		a.SetLastCrash(crashTrace)
 	}

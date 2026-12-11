@@ -46,8 +46,19 @@ func main() {
 	fake := panel.NewFake()
 	fake.Present = !*noPanel
 	link := panel.NewLink(fake, panel.Options{AllowDeviceReset: true})
-	hub := sensors.NewHub(time.Second, sensors.NewFake())
+	var a *app.App
+	weather := sensors.NewWeather(func() (bool, string) {
+		if a == nil {
+			return false, ""
+		}
+		c := a.Config()
+		return c.WeatherOn, c.WeatherPlace
+	}, "Phosphor/"+app.Version+" (+https://github.com/Expos-AI/Phosphor)")
+	hub := sensors.NewHub(time.Second, sensors.NewFake(), weather)
 	a, err := app.New(*data, link, hub, render.NewFonts("/usr/share/fonts/truetype"), &devPlatform{})
+	if a != nil {
+		a.Weather = weather
+	}
 	if err == nil && crashed {
 		a.SetLastCrash(crashTrace)
 	}

@@ -163,6 +163,10 @@ func (r *Renderer) drawWidget(dst *image.RGBA, t *Theme, wd *Widget, g geom, c C
 		r.drawRain(dst, t, wd, g, c)
 	case "warp":
 		r.drawWarp(p, t, wd, g, c)
+	case "calendar":
+		r.drawCalendar(dst, p, wd, g, c)
+	case "weather":
+		r.drawWeather(dst, p, wd, g, c)
 	}
 }
 
@@ -440,9 +444,20 @@ func (r *Renderer) drawGraph(p *painter, wd *Widget, g geom, c Context) {
 	p.roundRect(g.x, g.y, g.w, g.h, wd.Radius*g.s)
 	p.fill(withOpacity(ParseColor(wd.Color2, color.NRGBA{255, 255, 255, 20}), wd.Opacity))
 	n := max(wd.History, 5)
-	if len(hs.vals) < 2 {
+	// Faint guide lines at 25/50/75% so the chart reads as a chart even
+	// while its history is still filling up.
+	guide := ParseColor(wd.Color, color.NRGBA{255, 255, 255, 255})
+	guide.A = uint8(float64(guide.A) * 0.12)
+	p.begin()
+	for _, f := range []float64{0.25, 0.5, 0.75} {
+		y := g.y + g.h*f
+		p.line(g.x+g.w*0.02, y, g.x+g.w*0.98, y, math.Max(1, g.s))
+	}
+	p.fill(withOpacity(guide, wd.Opacity))
+	if len(hs.vals) == 0 {
 		return
 	}
+	th := math.Max(1.5, wd.Thickness*g.s/5)
 	step := g.w / float64(n-1)
 	x0 := g.x + g.w - step*float64(len(hs.vals)-1)
 	pt := func(i int) [2]float64 {
@@ -452,6 +467,13 @@ func (r *Renderer) drawGraph(p *painter, wd *Widget, g geom, c Context) {
 	src := r.gradSrc(wd, rectOf(g.x, g.y, g.w, g.h), 0, c)
 	area := line
 	area.A = uint8(float64(area.A) * 0.3)
+	if len(hs.vals) == 1 {
+		p.begin()
+		pt0 := pt(0)
+		p.circle(pt0[0], pt0[1], th*1.7)
+		p.fill(line)
+		return
+	}
 	poly := [][2]float64{{x0, g.y + g.h}}
 	for i := range hs.vals {
 		poly = append(poly, pt(i))
@@ -466,12 +488,13 @@ func (r *Renderer) drawGraph(p *painter, wd *Widget, g geom, c Context) {
 	} else {
 		p.fill(area)
 	}
-	th := math.Max(1.5, wd.Thickness*g.s/5)
 	p.begin()
 	for i := 1; i < len(hs.vals); i++ {
 		a, b := pt(i-1), pt(i)
 		p.line(a[0], a[1], b[0], b[1], th)
 	}
+	last := pt(len(hs.vals) - 1)
+	p.circle(last[0], last[1], th*1.7) // the live value
 	if src != nil {
 		p.fillSrc(src)
 	} else {

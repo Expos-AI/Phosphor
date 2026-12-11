@@ -79,9 +79,11 @@ func Presets() []*Theme {
 	out = append(out, spectrumPresets()...)
 	out = append(out, vaporPresets()...)
 	out = append(out, showcasePresets()...)
+	out = append(out, dailyPresets()...)
 	for _, t := range out {
 		t.Width, t.Height = 480, 480
 		t.Normalize()
 	}
-	return append(out, widePresets()...)
+	out = append(out, widePresets()...)
+	return append(out, wideDaily())
 }

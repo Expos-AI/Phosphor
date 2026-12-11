@@ -30,7 +30,7 @@
       <div class="card device-card">
         <div class="device"><img id="livePreview" alt="Live screen preview"></div>
         <div class="statline" id="statline"></div>
-        <div class="row gap wrap center">
+        <div class="device-actions">
           <button id="btnPause" class="btn">Pause</button>
           <button id="btnReconnect" class="btn">Reconnect</button>
           <button id="btnReport" class="btn" title="Opens a pre-filled GitHub report with your screen's USB id, size and Phosphor version, so support for your cooler can be confirmed or fixed">Report my cooler</button>
@@ -97,6 +97,7 @@
               <button data-kind="image">Image</button><button data-kind="rect">Rectangle</button>
               <hr><button data-kind="brackets">HUD corners</button><button data-kind="sun">Synthwave sun</button>
               <button data-kind="grid">Neon grid floor</button><button data-kind="scanlines">Scanlines</button>
+              <hr><button data-kind="calendar">Calendar</button><button data-kind="weather">Weather</button>
               <hr><button data-kind="rain">Digital rain</button><button data-kind="warp">Warp starfield</button><button data-kind="orbit">Spinning ring</button>
             </div></div>
         </div>
@@ -138,6 +139,16 @@
         <div class="field">Themes in rotation<div id="s_carouselThemes" class="checklist"></div></div>
       </div>
       <div class="card">
+        <h3>Weather</h3>
+        <p class="muted small" id="weatherOther" hidden>Weather is shared by all your screens. Set it up in the first screen's settings.</p>
+        <div id="weatherMain">
+        <label class="check"><input type="checkbox" id="s_weatherOn"> Show the weather on weather themes</label>
+        <div id="weatherPlaceRow"><label class="field">Your city <input type="text" id="s_weatherPlace" placeholder="e.g. Austin, Texas" maxlength="100"></label></div>
+        <p class="muted small" id="weatherStatus"></p>
+        <p class="muted small">Weather comes from Open-Meteo (free, no account). When it's on, Phosphor asks for your city's weather every 15 minutes. That's the only thing it sends.</p>
+        </div>
+      </div>
+      <div class="card">
         <h3>Night mode</h3>
         <label class="check"><input type="checkbox" id="s_nightMode"> Dim the screen at night</label>
         <div class="row gap"><label class="field">From <input type="time" id="s_nightStart"></label><label class="field">To <input type="time" id="s_nightEnd"></label></div>
@@ -162,7 +173,7 @@
       </div>
       <div class="card wide">
         <h3>Hardware sensors</h3>
-        <p class="muted small">Temperatures, clocks, power, voltages and fan/pump speeds come from the open-source <b>LibreHardwareMonitor</b> library plus its <b>PawnIO</b> driver. One click downloads the library from NuGet and the driver from its GitHub release (the only time Phosphor goes online).</p>
+        <p class="muted small">Temperatures, clocks, power, voltages and fan/pump speeds come from the open-source <b>LibreHardwareMonitor</b> library plus its <b>PawnIO</b> driver. One click downloads the library from NuGet and the driver from its GitHub release (the only time Phosphor goes online, apart from weather if you turn it on).</p>
         <div class="row gap setup-row"><button class="btn primary" id="btnSetup">Download &amp; set up sensors</button><span class="muted small" id="setupStatus"></span></div>
         <div class="progress" id="setupBar"><div></div></div>
         <label class="field">LibreHardwareMonitor folder or DLL <input id="s_lhmPath" placeholder="C:\Tools\LibreHardwareMonitor"></label>

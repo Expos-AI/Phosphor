@@ -119,6 +119,14 @@ Run twice: once on a static sensor theme (Dual Rings) and once on an animated on
 | **Watch** | In the exports: Open handles, Memory (working set / Go heap), Garbage collections, Frame writes, USB drop-outs. In Task Manager: Phosphor.exe CPU and memory (the PowerShell sidecar for LHM and the WebView2 processes are separate and not counted). |
 | **Pass** | Handles within ±5% between the 1 h and 24 h exports (no handle leak). Go heap under 15 MB and not growing. Phosphor.exe working set under 35 MB and not growing after the first hour. Longest GC pause under 5 ms. Failed writes 0, or each one followed by a recovery in the log. Static theme: Phosphor.exe CPU under 1% (Task Manager, which is a share of all cores). Animated themes cost more; record the number. |
 
+## 13. Weather (1.6+)
+
+| | |
+|---|---|
+| **Do** | Pick a Daily theme. Settings > Weather: tick it, type your city, Save. Then untick it and Save. |
+| **Expect** | Within a few seconds the status says "✓ City, Country". The weather widget shows the right temperature and icon (check against a weather site; °F if that setting is on). Turned off: the widget dims to "Weather is off" and no more requests are made (Resource Monitor > Network shows no Phosphor connections to open-meteo.com). A misspelled city shows "can't find …". |
+| **Pass** | Correct weather when on; no network traffic when off. |
+
 ## Recording results
 
 Copy this table into the release notes for the build under test:
@@ -137,3 +145,4 @@ Copy this table into the release notes for the build under test:
 | 10 | Hostile themes | | |
 | 11 | Tray/exit | | |
 | 12 | 24 h soak (static / animated) | | |
+| 13 | Weather on/off | | |

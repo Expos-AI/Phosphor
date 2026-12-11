@@ -10,12 +10,12 @@
 
 **Phosphor runs the screen on your AIO cooler without the brand's own app.** Thermalright, NZXT Kraken or Corsair iCUE LCD: one small, free program shows your temps with themes that actually look good, and then gets out of your way.
 
-- **Light, no BS.** One 11 MB .exe that used about 25 MB of RAM in testing. No installer, no account, no telemetry, no ads, no updater running in the background. It sits in the tray, and the only time it goes online is the one-time sensor download, when you click it.
+- **Light, no BS.** One 11 MB .exe. Phosphor itself uses around 25–40 MB of RAM; Task Manager also counts the sensor helper (a separate PowerShell process) and, while it's open, the window. No installer, no account, no telemetry, no ads, no updater running in the background. It sits in the tray and only goes online when you ask it to: the one-time sensor download, and the weather if you turn it on.
 - **Three big brands, one app.** Thermalright (all five of its screen types), NZXT Kraken (Z53/Z63/Z73, 2023, Elite, 2024) and Corsair iCUE LCD. Pick your cooler the first time you open it.
 - **Fits your screen.** Square, round or a long bar: every theme adapts, so nothing gets cut off by a round Kraken or stretched across a Trofeo Vision.
 - **Never stuck on the logo.** If your Thermalright screen drops back to the logo, Phosphor repairs the connection itself. No more Device Manager. [How it works](#the-thermalright-stuck-screen-fix)
 - **Sleeps when your PC does.** The cooler screen goes black when your monitors turn off or the PC sleeps (Modern Standby too) and comes straight back when you wake it.
-- **Looks incredible.** 21 animated themes, smooth gauges, glitch transitions and a drag-and-drop theme editor.
+- **Looks incredible.** 25 themes, from neon and animated to clean desk displays with a calendar and the weather. Smooth gauges, glitch transitions and a drag-and-drop theme editor.
 
 <sub>Not affiliated with Thermalright, NZXT or Corsair. Beta: tested on my own Thermalright FW360 Ultra; the other coolers follow protocols documented by other open-source projects and are untested so far. [Tell me how yours goes](../../issues/new?template=device_report.yml).</sub>
 
@@ -46,11 +46,15 @@ My FW360 Ultra screen kept dropping back to the logo and TRCC would lose it, som
 
 <img src="docs/media/themes.png" alt="Cyber Red, Spectrum and Vaporwave themes">
 
+<img src="docs/media/daily.jpg" alt="Daily themes: clock, weather, calendar and temps, on square and wide screens">
+
 Smooth gauges, warning values that pulse, glitch/fade/slide/wipe transitions, a boot animation, a theme carousel, night dimming, and a Vivid setting that makes the panel look brighter.
 
 **Every reading cooler screens show.** CPU temp, usage, clock and power. GPU temp, hotspot, usage, clocks, VRAM, power and fan. RAM, disk temps and activity, network up/down, CPU fan, AIO pump, case fans, motherboard and coolant temps. One click sets up the sensors. NVIDIA GPU readings work straight away, even before that.
 
-**Make your own.** A drag-and-drop editor with a live preview: gauges, graphs, clocks, text, images, GIF or video backgrounds, even a mirrored piece of your desktop. 8 fonts included, or use any you have installed. Share themes as .zip files.
+**More than temps.** The Daily themes turn the screen into a desk display: time, date, a month or week calendar and the current weather next to your CPU and GPU temps. The calendar works offline; the weather is optional (Settings > Weather, from Open-Meteo, no account needed).
+
+**Make your own.** A drag-and-drop editor with a live preview: gauges, graphs, clocks, calendars, weather, text, images, GIF or video backgrounds, even a mirrored piece of your desktop. 8 fonts included, or use any you have installed. Share themes as .zip files.
 
 <img src="docs/media/app-editor.png" alt="Theme editor">
 
@@ -123,7 +127,7 @@ Phosphor is built for these: *Thermalright LCD stuck on logo*, *TRCC not detecti
 
 ## Privacy
 
-No telemetry. Nothing goes online except the sensor download when you click it (nuget.org and github.com only); Report my cooler just opens a GitHub page in your browser. The Diagnostics tab and its export only read things on your PC. The UI runs on 127.0.0.1 with a random token. Settings and themes are in `%APPDATA%\Phosphor`. What Phosphor runs or loads with admin rights (the sensor library, the Start with Windows copy) is in `%ProgramData%\Phosphor`, which only administrators can open.
+No telemetry. Nothing goes online except the sensor download when you click it (nuget.org and github.com only) and, only if you turn it on, the weather: every 15 minutes Phosphor asks Open-Meteo (open-meteo.com) for the weather at the city you typed. No account, no key, nothing else is sent. Report my cooler just opens a GitHub page in your browser. The Diagnostics tab and its export only read things on your PC. The UI runs on 127.0.0.1 with a random token. Settings and themes are in `%APPDATA%\Phosphor`. What Phosphor runs or loads with admin rights (the sensor library, the Start with Windows copy) is in `%ProgramData%\Phosphor`, which only administrators can open.
 
 Phosphor doesn't install any drivers itself. The screen uses Windows' built-in WinUSB or HID drivers. Sensors come from LibreHardwareMonitor, which uses the PawnIO driver (it has its own installer you click through). Phosphor won't load a LibreHardwareMonitor older than 0.9.5, because those use the old WinRing0 driver with a known security hole. Theme files you import are size-checked and sanitized before anything is unpacked. The full security and reliability review is in [docs/AUDIT.md](docs/AUDIT.md).
 
