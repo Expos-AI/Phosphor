@@ -10,8 +10,10 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Expos-AI/phosphor/internal/logx"
+	"github.com/Expos-AI/phosphor/internal/lowpriv"
 )
 
 // Config is everything the user can set. Saved as config.json.
@@ -107,8 +109,14 @@ func (c *Config) sanitize() {
 	}
 	c.WeatherPlace = strings.TrimSpace(c.WeatherPlace)
 	if len(c.WeatherPlace) > 100 {
-		c.WeatherPlace = c.WeatherPlace[:100]
+		// Cut at a character boundary: half a letter is invalid UTF-8.
+		cut := 100
+		for cut > 0 && !utf8.RuneStart(c.WeatherPlace[cut]) {
+			cut--
+		}
+		c.WeatherPlace = c.WeatherPlace[:cut]
 	}
+	c.WeatherPlace = strings.ToValidUTF8(c.WeatherPlace, "")
 	if c.ClockFormat != "12h" && c.ClockFormat != "12h-ampm" {
 		c.ClockFormat = "24h"
 	}
@@ -146,7 +154,8 @@ func readConfigFile(path string, tries int) ([]byte, error) {
 		if i > 0 {
 			time.Sleep(100 * time.Millisecond)
 		}
-		if b, err = os.ReadFile(path); err == nil || errors.Is(err, fs.ErrNotExist) {
+		err = lowpriv.AsUser(func() (err error) { b, err = os.ReadFile(path); return err })
+		if err == nil || errors.Is(err, fs.ErrNotExist) {
 			break
 		}
 	}
@@ -160,7 +169,7 @@ func decodeConfig(path string, b []byte, c *Config) {
 	if err := json.Unmarshal(b, c); err != nil {
 		bad := path + ".bad"
 		logx.Warn("config.json is damaged (%v): using defaults for what could not be read; the damaged file is kept as %s", err, bad)
-		if werr := os.WriteFile(bad, b, 0o644); werr != nil {
+		if werr := lowpriv.AsUser(func() error { return os.WriteFile(bad, b, 0o644) }); werr != nil {
 			logx.Warn("could not keep the damaged config.json: %v", werr)
 		}
 	}
@@ -241,8 +250,13 @@ func (s *configStore) Update(f func(*Config)) (Config, error) {
 
 // writeFileSynced replaces path with b: a temp file next to it, flushed to
 // disk, then renamed over it, so a crash or power cut leaves the old file or
-// the new one, never half of one.
+// the new one, never half of one. The folder is the user's (%APPDATA%), so
+// this runs with the user's rights.
 func writeFileSynced(path string, b []byte) error {
+	return lowpriv.AsUser(func() error { return writeFileSyncedAsUser(path, b) })
+}
+
+func writeFileSyncedAsUser(path string, b []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}

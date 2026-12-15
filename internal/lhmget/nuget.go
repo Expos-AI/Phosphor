@@ -342,6 +342,13 @@ func copyBestLib(files map[string]*zip.File, dir string) (int, error) {
 	return 0, nil // no compatible lib (tools/analyzer package): nothing to copy
 }
 
+// Unpacking limits: a package is a zip, and a small zip can claim to hold
+// gigabytes.
+const (
+	maxDLL      = 256 << 20
+	maxUnpacked = 512 << 20
+)
+
 func copyFrom(files map[string]*zip.File, root, dir string) (int, bool, error) {
 	byTFM := map[string][]*zip.File{}
 	for name, f := range files {
@@ -363,7 +370,7 @@ func copyFrom(files map[string]*zip.File, root, dir string) (int, bool, error) {
 	if chosen == "" {
 		return 0, false, nil
 	}
-	n := 0
+	n, total := 0, int64(0)
 	for _, f := range byTFM[chosen] {
 		base := path.Base(strings.ReplaceAll(f.Name, `\`, "/"))
 		if !strings.EqualFold(path.Ext(base), ".dll") {
@@ -383,11 +390,17 @@ func copyFrom(files map[string]*zip.File, root, dir string) (int, bool, error) {
 			rc.Close()
 			return n, true, err
 		}
-		_, err = io.Copy(out, io.LimitReader(rc, 256<<20))
+		w, err := io.Copy(out, io.LimitReader(rc, maxDLL+1))
 		rc.Close()
 		out.Close()
-		if err != nil {
+		total += w
+		switch {
+		case err != nil:
 			return n, true, err
+		case w > maxDLL:
+			return n, true, fmt.Errorf("%s in the package is larger than %d MB", base, maxDLL>>20)
+		case total > maxUnpacked:
+			return n, true, fmt.Errorf("the package unpacks to more than %d MB", maxUnpacked>>20)
 		}
 		n++
 	}

@@ -14,6 +14,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -26,6 +27,7 @@ import (
 	"time"
 
 	"github.com/Expos-AI/phosphor/internal/logx"
+	"github.com/Expos-AI/phosphor/internal/lowpriv"
 	"github.com/Expos-AI/phosphor/internal/panel"
 	"github.com/Expos-AI/phosphor/internal/render"
 )
@@ -49,7 +51,46 @@ type Server struct {
 	Screens ScreenManager
 
 	mu    sync.Mutex
-	extra []display // screens driven besides the main one
+	extra []display            // screens driven besides the main one
+	codes map[string]time.Time // one-time codes for BrowserURL, and when each expires
+}
+
+// BrowserURL is the UI's address for a web browser. Unlike URL it doesn't
+// carry the token, which the browser's history would keep for any program
+// to read: it carries a code the page trades for the token once, within a
+// minute.
+func (s *Server) BrowserURL() string {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return s.URL // can't happen on a working system; the token then
+	}
+	code := hex.EncodeToString(b)
+	s.mu.Lock()
+	if s.codes == nil {
+		s.codes = map[string]time.Time{}
+	}
+	for c, exp := range s.codes {
+		if time.Now().After(exp) {
+			delete(s.codes, c)
+		}
+	}
+	s.codes[code] = time.Now().Add(time.Minute)
+	s.mu.Unlock()
+	return fmt.Sprintf("http://%s/?c=%s", s.ln.Addr().String(), code)
+}
+
+// redeem trades a one-time code for the token. The code is spent whether
+// or not it was still valid.
+func (s *Server) redeem(code string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for c, exp := range s.codes {
+		if subtle.ConstantTimeCompare([]byte(c), []byte(code)) == 1 {
+			delete(s.codes, c)
+			return time.Now().Before(exp)
+		}
+	}
+	return false
 }
 
 func NewServer(a *App, port int) (*Server, error) {
@@ -244,6 +285,16 @@ func writeJPEG(w http.ResponseWriter, img image.Image) {
 }
 
 func (s *Server) api(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/api/redeem" {
+		// The one request without the token: the page opened from
+		// BrowserURL asks for it with its code. Its own page only.
+		if r.Method != http.MethodPost || !s.ownOrigin(r.Header.Get("Origin")) || !s.redeem(r.URL.Query().Get("c")) {
+			httpErr(w, http.StatusForbidden, fmt.Errorf("this link has expired: open Phosphor from its tray icon"))
+			return
+		}
+		writeJSON(w, s.Token)
+		return
+	}
 	if !s.authorized(r) {
 		httpErr(w, http.StatusForbidden, fmt.Errorf("bad token"))
 		return
@@ -599,7 +650,8 @@ func (s *Server) themes(w http.ResponseWriter, r *http.Request, a *App, parts []
 		}
 		writeJSON(w, fname)
 	case sub == "media" && r.Method == http.MethodGet:
-		entries, _ := os.ReadDir(t.Dir)
+		var entries []os.DirEntry
+		_ = lowpriv.AsUser(func() error { entries, _ = os.ReadDir(t.Dir); return nil })
 		var files []string
 		for _, e := range entries {
 			if !e.IsDir() && e.Name() != "theme.json" && !strings.HasSuffix(e.Name(), ".tmp") {
@@ -632,7 +684,7 @@ var mediaExt = map[string]bool{".png": true, ".jpg": true, ".jpeg": true, ".gif"
 
 func (s *Server) upload(r *http.Request, a *App, t *render.Theme) (string, error) {
 	r.Body = http.MaxBytesReader(nil, r.Body, maxImportFile+1<<20)
-	if err := r.ParseMultipartForm(8 << 20); err != nil {
+	if err := parseForm(r); err != nil {
 		return "", err
 	}
 	f, hdr, err := r.FormFile("file")
@@ -662,33 +714,39 @@ func (s *Server) upload(r *http.Request, a *App, t *render.Theme) (string, error
 		return "", tooBig
 	}
 	// Into a temp file first: a failed or oversized upload must not leave a
-	// cut-off file, or destroy the one it was replacing.
-	out, err := os.CreateTemp(t.Dir, "upload-*.tmp")
-	if err != nil {
-		return "", err
-	}
-	tmp := out.Name()
-	n, err := io.Copy(out, io.LimitReader(f, maxImportFile+1))
-	if cerr := out.Close(); err == nil {
-		err = cerr
-	}
-	if err == nil && n > maxImportFile {
-		err = tooBig
-	}
-	if err == nil {
-		// Windows won't replace a file that is open, and the one being
-		// replaced is often playing: stop the decoders and try again.
-		for i := 0; ; i++ {
-			if err = os.Rename(tmp, dst); err == nil || i == 10 {
-				break
-			}
-			a.Renderer.Close()
-			a.editR.Close()
-			time.Sleep(150 * time.Millisecond)
+	// cut-off file, or destroy the one it was replacing. The theme folder is
+	// the user's to change, so this runs with the user's rights.
+	err = lowpriv.AsUser(func() error {
+		out, err := os.CreateTemp(t.Dir, "upload-*.tmp")
+		if err != nil {
+			return err
 		}
-	}
+		tmp := out.Name()
+		n, err := io.Copy(out, io.LimitReader(f, maxImportFile+1))
+		if cerr := out.Close(); err == nil {
+			err = cerr
+		}
+		if err == nil && n > maxImportFile {
+			err = tooBig
+		}
+		if err == nil {
+			// Windows won't replace a file that is open, and the one being
+			// replaced is often playing: stop the decoders and try again.
+			for i := 0; ; i++ {
+				if err = os.Rename(tmp, dst); err == nil || i == 10 {
+					break
+				}
+				a.Renderer.Close()
+				a.editR.Close()
+				time.Sleep(150 * time.Millisecond)
+			}
+		}
+		if err != nil {
+			os.Remove(tmp)
+		}
+		return err
+	})
 	if err != nil {
-		os.Remove(tmp)
 		return "", err
 	}
 	logx.Info("media uploaded to %q: %q", t.Name, fname)
@@ -699,15 +757,22 @@ func (s *Server) upload(r *http.Request, a *App, t *render.Theme) (string, error
 // exportTheme sends the theme folder as a zip. The zip is built completely
 // (in a temp file: a theme can hold large videos) before anything is sent,
 // so a file that can't be read gives an error instead of a broken download.
+//
+// The theme folder and %TEMP% are the user's to change, so the zip is built
+// with the user's rights: a link in the theme folder can't make Phosphor
+// read a file the user couldn't read.
 func (s *Server) exportTheme(w http.ResponseWriter, t *render.Theme) {
-	tmp, err := os.CreateTemp("", "phosphor-export-*.zip")
-	if err != nil {
-		httpErr(w, 500, err)
-		return
+	var tmp *os.File
+	err := lowpriv.AsUser(func() (err error) {
+		if tmp, err = os.CreateTemp("", "phosphor-export-*.zip"); err != nil {
+			return err
+		}
+		return zipDir(tmp, t.Dir)
+	})
+	if tmp != nil {
+		defer lowpriv.AsUser(func() error { return os.Remove(tmp.Name()) })
+		defer tmp.Close()
 	}
-	defer os.Remove(tmp.Name())
-	defer tmp.Close()
-	err = zipDir(tmp, t.Dir)
 	var size int64
 	if err == nil {
 		size, err = tmp.Seek(0, io.SeekCurrent)
@@ -722,7 +787,7 @@ func (s *Server) exportTheme(w http.ResponseWriter, t *render.Theme) {
 	}
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.phosphor.zip"`, t.Name))
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": t.Name + ".phosphor.zip"}))
 	if _, err := io.Copy(w, tmp); err != nil {
 		logx.Warn("export of theme %q: %v", t.Name, err)
 	}
@@ -755,6 +820,13 @@ func zipDir(w io.Writer, dir string) error {
 		}
 	}
 	return zw.Close()
+}
+
+// parseForm reads a multipart upload. What doesn't fit in 8 MB of memory
+// spills to %TEMP%, a folder the user can change, so it is written with the
+// user's rights.
+func parseForm(r *http.Request) error {
+	return lowpriv.AsUser(func() error { return r.ParseMultipartForm(8 << 20) })
 }
 
 // Theme zip limits: the zip itself, everything unpacked, and one media file.
@@ -792,6 +864,12 @@ func safeZipName(name string) string {
 		return ""
 	}
 	if badName.MatchString(n) {
+		return ""
+	}
+	// Media names also go through the renderer's own rules (device names
+	// with a space before the dot, "COM¹"...), so nothing a zip carries can
+	// be written where the theme can't name it.
+	if n != "theme.json" && !render.SafeMediaName(n) {
 		return ""
 	}
 	return n
@@ -856,7 +934,7 @@ func (s *Server) importTheme(r *http.Request, a *App) (string, error) {
 	r.Body = http.MaxBytesReader(nil, r.Body, maxImportZip+1<<20)
 	// Small memory limit: the upload spills to a temp file (removed by
 	// net/http when the request ends) instead of sitting in RAM.
-	if err := r.ParseMultipartForm(8 << 20); err != nil {
+	if err := parseForm(r); err != nil {
 		return "", err
 	}
 	f, hdr, err := r.FormFile("file")
@@ -892,21 +970,24 @@ func (s *Server) importTheme(r *http.Request, a *App) (string, error) {
 		name = fmt.Sprintf("%s (%d)", base, i)
 	}
 	dir, fresh := a.newThemeDir(name)
-	err = os.MkdirAll(dir, 0o755)
-	for fn, b := range files {
-		if err != nil {
-			break
+	err = lowpriv.AsUser(func() error {
+		err := os.MkdirAll(dir, 0o755)
+		for fn, b := range files {
+			if err != nil {
+				break
+			}
+			if fn != "theme.json" {
+				err = os.WriteFile(filepath.Join(dir, fn), b, 0o644)
+			}
 		}
-		if fn != "theme.json" {
-			err = os.WriteFile(filepath.Join(dir, fn), b, 0o644)
-		}
-	}
+		return err
+	})
 	if err == nil {
 		err = a.saveThemeLocked(name, &theme)
 	}
 	if err != nil {
 		if fresh {
-			os.RemoveAll(dir) // don't leave half a theme behind
+			_ = lowpriv.AsUser(func() error { return os.RemoveAll(dir) }) // don't leave half a theme behind
 		}
 		return "", err
 	}

@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Expos-AI/phosphor/internal/lowpriv"
 )
 
 const (
@@ -40,15 +42,22 @@ func Init(dir string, verbose bool) error {
 	defer mu.Unlock()
 	debug = verbose
 	retryAt = time.Time{}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := lowpriv.AsUser(func() error { return os.MkdirAll(dir, 0o755) }); err != nil {
 		return err
 	}
 	path = filepath.Join(dir, "phosphor.log")
 	return openLocked()
 }
 
+// The log lives in a folder the user can change, so it is opened, rotated
+// and emptied with the user's rights: a link planted in its place must not
+// make Phosphor append to, move or empty a file of someone's choosing.
 func openLocked() error {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	var f *os.File
+	err := lowpriv.AsUser(func() (err error) {
+		f, err = os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		return err
+	})
 	if err != nil {
 		return err
 	}
@@ -106,14 +115,14 @@ func keepLocked(e Entry) {
 func rotateLocked(now time.Time) {
 	file.Close() // Windows won't rename an open file
 	file = nil
-	if err := os.Rename(path, path+".1"); err != nil {
+	if err := lowpriv.AsUser(func() error { return os.Rename(path, path+".1") }); err != nil {
 		// Typically the .1 file is open in another program. Keep appending
 		// to this one and try again later; past the hard limit, start it over
 		// rather than let it grow without end.
 		retryAt = now.Add(retryEvery)
 		keepLocked(Entry{Time: now, Level: "WARN", Msg: "log rotation failed, will retry: " + err.Error()})
 		if written > hardMaxBytes {
-			if err := os.Truncate(path, 0); err != nil {
+			if err := lowpriv.AsUser(func() error { return os.Truncate(path, 0) }); err != nil {
 				keepLocked(Entry{Time: now, Level: "WARN", Msg: "the log file could not be emptied: " + err.Error()})
 			}
 		}

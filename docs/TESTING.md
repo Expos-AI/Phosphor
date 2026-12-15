@@ -127,6 +127,14 @@ Run twice: once on a static sensor theme (Dual Rings) and once on an animated on
 | **Expect** | Within a few seconds the status says "✓ City, Country". The weather widget shows the right temperature and icon (check against a weather site; °F if that setting is on). Turned off: the widget dims to "Weather is off" and no more requests are made (Resource Monitor > Network shows no Phosphor connections to open-meteo.com). A misspelled city shows "can't find …". |
 | **Pass** | Correct weather when on; no network traffic when off. |
 
+## 14. Settings with the user's rights (1.6.1+)
+
+| | |
+|---|---|
+| **Do** | Update an existing install. Change a setting, save a theme, rename, copy, delete, import and export a theme, upload an image. Open the log folder. Then, in `%APPDATA%\Phosphor\themes`, right-click a theme folder > Properties > Security > Advanced. Finally run "Download & set up sensors" on a PC without PawnIO. |
+| **Expect** | Everything works as before. New theme folders are owned by your account, not by Administrators. Sensor setup says in the Activity log "PawnIO installer … is signed by …" and opens the installer. |
+| **Pass** | No errors, owner is your account, the installer runs. |
+
 ## Recording results
 
 Copy this table into the release notes for the build under test:

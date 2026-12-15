@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/Expos-AI/phosphor/internal/lowpriv"
 )
 
 // Crash capture. Phosphor has no console window, so a Go panic would vanish.
@@ -31,7 +33,14 @@ func CrashSetup() (crashed bool, trace string) {
 	}
 	crashPath = filepath.Join(dir, "crash.log")
 	markerPath = filepath.Join(dir, "running.marker")
+	// The logs folder is the user's to change: see openLocked.
+	if err := lowpriv.AsUser(func() error { crashed, trace = crashSetup(); return nil }); err != nil {
+		Warn("crash log: %v", err)
+	}
+	return crashed, trace
+}
 
+func crashSetup() (crashed bool, trace string) {
 	size := fileSize(crashPath)
 	if b, err := os.ReadFile(markerPath); err == nil {
 		if was, err := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64); err == nil && size > was {
@@ -92,7 +101,7 @@ func keepTail(p string, n int64) error {
 // CleanExit removes the run marker.
 func CleanExit() {
 	if markerPath != "" {
-		_ = os.Remove(markerPath)
+		_ = lowpriv.AsUser(func() error { return os.Remove(markerPath) })
 	}
 }
 
@@ -127,8 +136,8 @@ func Tail(n int) []string {
 	mu.Lock()
 	p := path
 	mu.Unlock()
-	f, err := os.Open(p)
-	if err != nil {
+	var f *os.File
+	if lowpriv.AsUser(func() (err error) { f, err = os.Open(p); return err }) != nil {
 		return nil
 	}
 	defer f.Close()

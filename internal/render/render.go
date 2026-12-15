@@ -5,7 +5,6 @@ import (
 	"image"
 	"image/color"
 	"image/draw"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -116,7 +115,7 @@ func (r *Renderer) background(dst *image.RGBA, t *Theme, c Context) {
 			r.setErr("background GIF not set")
 			return
 		}
-		st, err := os.Stat(path)
+		st, err := statAsUser(path)
 		if err != nil {
 			r.setErr("background GIF: " + err.Error())
 			return

@@ -102,11 +102,19 @@ func main() {
 
 	var migrated bool
 	var migrateErr error
+	// %APPDATA% is the user's to change, so everything Phosphor does in it
+	// is done with the user's rights (see lowpriv.AsUser).
 	if suffix == "" {
 		migrated, migrateErr = migrateDataDir(dataDir) // carries over a FrostPanel install
 	}
-	_ = os.MkdirAll(dataDir, 0o755)
-	_ = os.Remove(filepath.Join(dataDir, "ui.url")) // older builds left the address where any program could read it
+	if err := lowpriv.AsUser(func() error {
+		_ = os.MkdirAll(dataDir, 0o755)
+		_ = os.Remove(filepath.Join(dataDir, "ui.url")) // older builds left the address where any program could read it
+		return nil
+	}); err != nil {
+		messageBox("Phosphor", "Phosphor can't drop its administrator rights to use your settings folder, so it won't touch it: "+err.Error())
+		return
+	}
 
 	if err := logx.Init(filepath.Join(dataDir, "logs"), false); err != nil {
 		messageBox("Phosphor", "Can't write logs: "+err.Error())
@@ -268,7 +276,7 @@ func main() {
 	safeGo("panel link", func() { link.Run(ctx) })
 	safeGo("render loop", func() { a.Run(ctx) })
 	safeGo("lights", func() { runLights(ctx, apps) })
-	win := &window{url: srv.URL, dataDir: dataDir, title: title}
+	win := &window{url: srv.URL, browserURL: srv.BrowserURL, dataDir: dataDir, title: title}
 	var hintOnce sync.Once
 	win.onClosed = func() {
 		hintOnce.Do(func() {
@@ -366,6 +374,7 @@ func main() {
 // falling back to the default browser. There is never more than one window.
 type window struct {
 	url, dataDir string
+	browserURL   func() string // the address for a browser: a one-time code instead of the token
 	title        string
 	onClosed     func()
 
@@ -504,7 +513,9 @@ func (w *window) browser() {
 	if closed {
 		return
 	}
-	cmd := exec.Command(secdir.System("rundll32.exe"), "url.dll,FileProtocolHandler", w.url)
+	// Not w.url: the browser's history would keep the token. The address
+	// carries a code that works once, for a minute.
+	cmd := exec.Command(secdir.System("rundll32.exe"), "url.dll,FileProtocolHandler", w.browserURL())
 	err := lowpriv.Apply(cmd)
 	if err == nil {
 		if err = cmd.Start(); err == nil {

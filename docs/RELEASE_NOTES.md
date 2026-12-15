@@ -1,3 +1,16 @@
+## Phosphor 1.6.1 (beta)
+
+A security release. Nothing to do after updating.
+
+- **Your settings folder can't be used against Phosphor.** Phosphor runs as administrator (the sensors need it), but it now reads and writes your settings, themes and logs with your own rights. Before, a program running with ordinary rights could plant a link in `%APPDATA%\Phosphor` and get Phosphor to write, delete or read files anywhere on the PC.
+- **The PawnIO installer is checked before it runs.** Sensor setup now runs the downloaded installer only if Windows trusts its digital signature and it was signed by PawnIO's author.
+- **Programs Phosphor starts as administrator** (the sensor helper, Task Scheduler, the USB repair, the PawnIO installer) no longer take their search path or temp folder from your user environment, which any program can edit.
+- **Libraries are only loaded from folders closed to ordinary programs**, checked each time instead of assumed for everything under Program Files.
+- **Theme zips can't name Windows devices** (like `NUL` or `COM1`), and theme names can't either.
+- **The browser fallback no longer puts the window's key in your browser history.**
+- Smaller fixes: download size limits and stricter redirects in sensor setup, "Close conflicting apps" only touches your own session, long weather place names no longer cut a letter in half.
+- **Tested on Windows on every change now**, with the release published by a separate step that can't run build code. Details in [docs/AUDIT.md](docs/AUDIT.md) section 7.
+
 ## Phosphor 1.6.0 (beta)
 
 More than temps, more screens, and a cleaner look.

@@ -359,13 +359,15 @@ var mediaExts = map[string]bool{".png": true, ".jpg": true, ".jpeg": true, ".gif
 // colons, names Windows maps to devices (CON, NUL, COM1...) or silently
 // rewrites (trailing dots and spaces), and other file types.
 func (t *Theme) SafeMediaPath(name string) (string, bool) {
-	if t.Dir == "" || !safeMediaName(name) {
+	if t.Dir == "" || !SafeMediaName(name) {
 		return "", false
 	}
 	return filepath.Join(t.Dir, name), true
 }
 
-func safeMediaName(name string) bool {
+// SafeMediaName reports whether name is a plain media file name that stays
+// in its folder and that Windows won't map to a device or rewrite.
+func SafeMediaName(name string) bool {
 	if name == "" || len(name) > 255 || strings.ContainsAny(name, `/\:*?"<>|`) || strings.Contains(name, "..") ||
 		strings.TrimRight(name, ". ") != name || !mediaExts[strings.ToLower(filepath.Ext(name))] {
 		return false
@@ -375,17 +377,21 @@ func safeMediaName(name string) bool {
 			return false
 		}
 	}
-	// Windows resolves a device name whatever follows the first dot.
+	return !DeviceName(name)
+}
+
+// DeviceName reports whether Windows maps name to a device (CON, NUL,
+// COM1...) instead of a file, in any folder. It does so whatever follows the
+// first dot and with spaces before it.
+func DeviceName(name string) bool {
 	stem, _, _ := strings.Cut(name, ".")
 	stem = strings.ToUpper(strings.TrimRight(stem, " "))
 	switch stem {
 	case "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$":
-		return false
+		return true
 	}
-	if r := []rune(stem); len(r) == 4 && (stem[:3] == "COM" || stem[:3] == "LPT") && strings.ContainsRune("0123456789¹²³", r[3]) {
-		return false
-	}
-	return true
+	r := []rune(stem)
+	return len(r) == 4 && (stem[:3] == "COM" || stem[:3] == "LPT") && strings.ContainsRune("0123456789¹²³", r[3])
 }
 
 // Clone deep-copies a theme.

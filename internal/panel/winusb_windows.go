@@ -589,6 +589,7 @@ func pnputil(args ...string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), pnputilTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, secdir.System("pnputil.exe"), args...)
+	cmd.Env = secdir.CleanEnv() // it runs elevated: no PATH or hooks from the user's environment
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
 	cmd.WaitDelay = 2 * time.Second // don't wait on output a killed pnputil's child still holds open
 	out, err := cmd.CombinedOutput()

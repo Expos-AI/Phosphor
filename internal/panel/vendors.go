@@ -138,7 +138,7 @@ func (k kraken) Handshake(t Transport, m *Model) (Profile, error) {
 		if _, err := krakenCmd(t, 0x39, 0x38, 0x01, 0x02, 0x00); err != nil { // liquid mode
 			return Profile{}, err
 		}
-		time.Sleep(100 * time.Millisecond)
+		sleep(100 * time.Millisecond)
 		if _, err := krakenCmd(t, 0x39, 0x38, 0x01, 0x04, 0x00); err != nil { // bucket mode
 			return Profile{}, err
 		}
@@ -150,13 +150,13 @@ func (k kraken) Handshake(t Transport, m *Model) (Profile, error) {
 		if _, err := krakenCmd(t, 0x39, 0x38, 0x01, 0x02, 0x00); err != nil {
 			return Profile{}, err
 		}
-		time.Sleep(100 * time.Millisecond)
+		sleep(100 * time.Millisecond)
 		for b := 0; b < 16; b++ {
 			for try := 0; try < 3; try++ {
 				if ok, err := krakenCmd(t, 0x33, 0x32, 0x02, byte(b)); err != nil || ok {
 					break
 				}
-				time.Sleep(100 * time.Millisecond)
+				sleep(100 * time.Millisecond)
 			}
 		}
 		units := int(math.Ceil(float64(st.bucket)/1024 + 1))

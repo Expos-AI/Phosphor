@@ -173,7 +173,7 @@ func (trHID2) Handshake(t Transport, m *Model) (Profile, error) {
 			last = err
 			continue
 		}
-		time.Sleep(50 * time.Millisecond)
+		sleep(50 * time.Millisecond)
 		resp, err := readStream(t, EPIn, 512, 2*time.Second)
 		if err != nil {
 			last = err
@@ -184,7 +184,7 @@ func (trHID2) Handshake(t Transport, m *Model) (Profile, error) {
 			return p, nil
 		}
 		last = err
-		time.Sleep(200 * time.Millisecond)
+		sleep(200 * time.Millisecond)
 	}
 	return Profile{}, last
 }
@@ -257,7 +257,7 @@ func (trF5) Handshake(t Transport, m *Model) (Profile, error) {
 			last = err
 			continue
 		}
-		time.Sleep(50 * time.Millisecond)
+		sleep(50 * time.Millisecond)
 		resp, err := readStream(t, EPIn, 1024, 2*time.Second)
 		if err != nil {
 			last = err
@@ -419,7 +419,7 @@ func (trSCSI) Handshake(t Transport, m *Model) (Profile, error) {
 			return Profile{}, fmt.Errorf("poll: %w", err)
 		}
 		if len(resp) >= 8 && bytes.Equal(resp[4:8], []byte{0xA1, 0xA2, 0xA3, 0xA4}) {
-			time.Sleep(3 * time.Second) // still booting
+			sleep(3 * time.Second) // still booting
 			continue
 		}
 		break
@@ -428,11 +428,11 @@ func (trSCSI) Handshake(t Transport, m *Model) (Profile, error) {
 		return Profile{}, errors.New("poll returned nothing")
 	}
 	fbl := int(resp[0])
-	time.Sleep(time.Second) // the panel resets its USB side after the poll
+	sleep(time.Second) // the panel resets its USB side after the poll
 	if err := ct.SendCDB(scsiCDB(0x1F5, scsiPollSize), make([]byte, scsiPollSize), 10*time.Second); err != nil {
 		return Profile{}, fmt.Errorf("init: %w", err)
 	}
-	time.Sleep(100 * time.Millisecond)
+	sleep(100 * time.Millisecond)
 	p := fblProfile(fbl, byte(fbl), 0)
 	p.Format, p.JPEG = FormatRGB565, false
 	if fbl == 51 {

@@ -398,3 +398,44 @@ func TestRestartKeepsPause(t *testing.T) {
 		t.Errorf("after the repair a paused link is %q", st)
 	}
 }
+
+// The browser address carries a code, not the token; the code buys the
+// token once, from the page's own origin, and is then spent.
+func TestBrowserURLCode(t *testing.T) {
+	a := newTestApp(t)
+	s, host := newTestServer(t, a)
+	h := s.handler()
+	u := s.BrowserURL()
+	if strings.Contains(u, s.Token) {
+		t.Fatal("the browser address carries the token")
+	}
+	code := u[strings.Index(u, "?c=")+3:]
+	redeem := func(method, origin, c string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, "http://"+host+"/api/redeem?c="+c, nil)
+		if origin != "" {
+			r.Header.Set("Origin", origin)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	own := "http://" + host
+	if w := redeem(http.MethodPost, "https://evil.example", code); w.Code != http.StatusForbidden {
+		t.Fatalf("another origin got %d", w.Code)
+	}
+	if w := redeem(http.MethodGet, own, code); w.Code != http.StatusForbidden {
+		t.Fatalf("GET got %d", w.Code)
+	}
+	wrong := []byte(code)
+	wrong[0] = "01"[map[bool]int{true: 1}[wrong[0] == '0']]
+	if w := redeem(http.MethodPost, own, string(wrong)); w.Code != http.StatusForbidden {
+		t.Fatalf("a wrong code got %d", w.Code)
+	}
+	w := redeem(http.MethodPost, own, code)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), s.Token) {
+		t.Fatalf("the right code got %d %q", w.Code, w.Body.String())
+	}
+	if w := redeem(http.MethodPost, own, code); w.Code != http.StatusForbidden {
+		t.Fatalf("a spent code got %d", w.Code)
+	}
+}

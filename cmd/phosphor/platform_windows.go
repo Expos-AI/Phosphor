@@ -113,6 +113,18 @@ func (winPlatform) IsAdmin() bool {
 	return windows.GetCurrentProcessToken().IsElevated()
 }
 
+// inThisSession reports whether a process runs in Phosphor's own logon
+// session. A program of the same name that another signed-in user runs is
+// theirs: Phosphor's administrator rights could close it, but it must not.
+func inThisSession(pid uint32) bool {
+	var mine, theirs uint32
+	if windows.ProcessIdToSessionId(windows.GetCurrentProcessId(), &mine) != nil ||
+		windows.ProcessIdToSessionId(pid, &theirs) != nil {
+		return false
+	}
+	return mine == theirs
+}
+
 func processes() map[uint32]string {
 	out := map[uint32]string{}
 	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
@@ -148,7 +160,7 @@ func (w winPlatform) CloseConflicting() error {
 	conflicting := w.conflicting()
 	for pid, n := range processes() {
 		for _, c := range conflicting {
-			if !strings.EqualFold(n, c) {
+			if !strings.EqualFold(n, c) || !inThisSession(pid) {
 				continue
 			}
 			h, err := windows.OpenProcess(windows.PROCESS_TERMINATE, false, pid)
