@@ -57,7 +57,24 @@ type ghRelease struct {
 	} `json:"assets"`
 }
 
-var httpClient = &http.Client{Timeout: 10 * time.Minute}
+// httpClient refuses a redirect to a host off the allow-list before
+// following it, rather than after the request was made.
+var httpClient = &http.Client{Timeout: 10 * time.Minute, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("too many redirects")
+	}
+	if !trustedHost(req.URL.String()) {
+		return fmt.Errorf("refusing a redirect to %s", req.URL.Host)
+	}
+	return nil
+}}
+
+// pawnIOSigner is what the name on the PawnIO installer's signing
+// certificate must contain (it is published by namazso).
+const pawnIOSigner = "namazso"
+
+// maxInstaller caps the PawnIO download (the installer is a few MB).
+const maxInstaller = 64 << 20
 
 // Setup as a whole gets this long, the PawnIO installer window this long.
 const (
@@ -219,9 +236,9 @@ func (s *sensorSetup) run(ctx context.Context) (restart bool, err error) {
 		return false, fmt.Errorf("LibreHardwareMonitor installed, but no PawnIO installer was found")
 	}
 	// The installer runs with admin rights, so it is kept where only
-	// administrators can write, under a name nobody can guess beforehand. It
-	// is trusted because of HTTPS and the host allow-list only: its signature
-	// isn't pinned.
+	// administrators can write, under a name nobody can guess beforehand,
+	// and it only runs if Windows trusts its signature and the signature is
+	// PawnIO's author's.
 	f, err := os.CreateTemp(tmpRoot, "PawnIO_setup-*.exe")
 	if err != nil {
 		return false, err
@@ -235,6 +252,11 @@ func (s *sensorSetup) run(ctx context.Context) (restart bool, err error) {
 	if err != nil {
 		return false, fmt.Errorf("LibreHardwareMonitor installed, but the PawnIO download failed: %w", err)
 	}
+	signer, err := verifySigned(ptmp, pawnIOSigner)
+	if err != nil {
+		return false, fmt.Errorf("LibreHardwareMonitor installed, but the downloaded PawnIO installer was not run: %v. Install PawnIO yourself from https://pawnio.eu, then run setup again", err)
+	}
+	logx.Info("sensor setup: PawnIO installer %s is signed by %q", prel.TagName, signer)
 	s.set(func(st *setupStatus) {
 		st.Step = "Installing PawnIO: follow the installer window that just opened"
 		st.Progress = -1
@@ -274,8 +296,16 @@ func (s *sensorSetup) fetch(ctx context.Context, u string) ([]byte, error) {
 	if !trustedHost(resp.Request.URL.String()) {
 		return nil, fmt.Errorf("redirected to an unexpected host")
 	}
-	return io.ReadAll(io.LimitReader(resp.Body, 128<<20))
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxPackage+1))
+	if err == nil && len(b) > maxPackage {
+		return nil, fmt.Errorf("%s is larger than %d MB", u, maxPackage>>20)
+	}
+	return b, err
 }
+
+// maxPackage caps one sensor library package; a cut-off package would only
+// fail later with a confusing zip error.
+const maxPackage = 128 << 20
 
 func latestRelease(ctx context.Context, repo string) (*ghRelease, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.github.com/repos/"+repo+"/releases/latest", nil)
@@ -331,6 +361,9 @@ func (s *sensorSetup) download(ctx context.Context, link string, f *os.File, lab
 		return fmt.Errorf("download was redirected to an unexpected host")
 	}
 	total := resp.ContentLength
+	if total > maxInstaller {
+		return fmt.Errorf("the download is %d MB, more than an installer should be", total>>20)
+	}
 	var done int64
 	buf := make([]byte, 64<<10)
 	for {
@@ -340,6 +373,9 @@ func (s *sensorSetup) download(ctx context.Context, link string, f *os.File, lab
 				return err
 			}
 			done += int64(n)
+			if done > maxInstaller {
+				return fmt.Errorf("the download is more than %d MB, more than an installer should be", maxInstaller>>20)
+			}
 			s.set(func(st *setupStatus) {
 				st.Step = label
 				if total > 0 {

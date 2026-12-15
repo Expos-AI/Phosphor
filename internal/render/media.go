@@ -185,7 +185,7 @@ type imageCache struct {
 }
 
 func (c *imageCache) get(path string, w, h int, fit string) (*image.RGBA, error) {
-	st, err := os.Stat(path)
+	st, err := statAsUser(path)
 	if err != nil {
 		return nil, err
 	}
@@ -196,7 +196,7 @@ func (c *imageCache) get(path string, w, h int, fit string) (*image.RGBA, error)
 		return img, nil
 	}
 	c.mu.Unlock()
-	f, err := os.Open(path)
+	f, err := openAsUser(path)
 	if err != nil {
 		return nil, err
 	}
@@ -218,6 +218,23 @@ func (c *imageCache) get(path string, w, h int, fit string) (*image.RGBA, error)
 	return img, nil
 }
 
+// Media files sit in theme folders, which the user can change: they are
+// opened with the user's rights, so a link there can't show a file the user
+// couldn't read.
+func openAsUser(path string) (f *os.File, err error) {
+	if aerr := lowpriv.AsUser(func() error { f, err = os.Open(path); return nil }); aerr != nil {
+		return nil, aerr
+	}
+	return f, err
+}
+
+func statAsUser(path string) (st os.FileInfo, err error) {
+	if aerr := lowpriv.AsUser(func() error { st, err = os.Stat(path); return nil }); aerr != nil {
+		return nil, aerr
+	}
+	return st, err
+}
+
 // gifAnim is a decoded, pre-scaled animated GIF.
 type gifAnim struct {
 	frames []*image.RGBA
@@ -226,7 +243,7 @@ type gifAnim struct {
 }
 
 func loadGIF(path string, w, h int, fit string) (*gifAnim, error) {
-	f, err := os.Open(path)
+	f, err := openAsUser(path)
 	if err != nil {
 		return nil, err
 	}

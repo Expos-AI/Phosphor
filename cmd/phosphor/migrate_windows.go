@@ -13,6 +13,7 @@ import (
 
 	"github.com/Expos-AI/phosphor/internal/app"
 	"github.com/Expos-AI/phosphor/internal/logx"
+	"github.com/Expos-AI/phosphor/internal/lowpriv"
 )
 
 // The app used to be called FrostPanel. These carry an existing install over
@@ -25,7 +26,7 @@ const legacyName = "FrostPanel"
 // otherwise fight Phosphor for the panel and keep its files locked.
 func stopLegacyInstance() {
 	for pid, n := range processes() {
-		if !strings.EqualFold(n, legacyName+".exe") {
+		if !strings.EqualFold(n, legacyName+".exe") || !inThisSession(pid) {
 			continue
 		}
 		if h, err := windows.OpenProcess(windows.PROCESS_TERMINATE|windows.SYNCHRONIZE, false, pid); err == nil {
@@ -40,27 +41,38 @@ func stopLegacyInstance() {
 // time Phosphor runs and reports whether it did. When that fails nothing is
 // left half-copied: the user chooses between another try and a fresh start
 // (which leaves the old folder alone).
+//
+// Both folders are in %APPDATA%, which the user (and any program they run)
+// can change, so the file work is done with the user's rights.
 func migrateDataDir(dataDir string) (bool, error) {
-	if _, err := os.Stat(dataDir); err == nil {
-		return false, nil
-	}
 	old := filepath.Join(filepath.Dir(dataDir), legacyName)
-	if st, err := os.Stat(old); err != nil || !st.IsDir() {
+	todo := false
+	if err := lowpriv.AsUser(func() error {
+		_, err := os.Lstat(dataDir)
+		st, oerr := os.Lstat(old)
+		todo = os.IsNotExist(err) && oerr == nil && st.IsDir()
+		return nil
+	}); err != nil || !todo {
 		return false, nil
 	}
 	for {
 		stopLegacyInstance()
 		time.Sleep(300 * time.Millisecond)
-		if err := os.Rename(old, dataDir); err == nil {
-			return true, nil
-		}
-		// Something still holds a file: copy instead and leave the old folder.
-		err := copyTree(old, dataDir)
+		err := lowpriv.AsUser(func() error {
+			if os.Rename(old, dataDir) == nil {
+				return nil
+			}
+			// Something still holds a file: copy instead and leave the old folder.
+			err := copyTree(old, dataDir)
+			if err != nil {
+				// A partial copy would pass for a finished one at the next start.
+				_ = os.RemoveAll(dataDir)
+			}
+			return err
+		})
 		if err == nil {
 			return true, nil
 		}
-		// A partial copy would pass for a finished one at the next start.
-		_ = os.RemoveAll(dataDir)
 		if !askYesNo("Phosphor", "Your FrostPanel settings and themes couldn't be carried over:\n\n"+err.Error()+
 			"\n\nTry again? No starts Phosphor with fresh settings; the FrostPanel folder stays where it is ("+old+").") {
 			return false, err

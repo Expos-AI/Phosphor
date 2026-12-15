@@ -5,6 +5,7 @@ package secdir
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"unsafe"
 
@@ -84,5 +85,37 @@ func TestEnsure(t *testing.T) {
 	defer windows.CloseHandle(held)
 	if _, err := os.Stat(filepath.Join(p, "keep")); err != nil {
 		t.Error("our own folder was replaced on the second run")
+	}
+}
+
+// CleanEnv must not pass on what the user's environment says about where to
+// load code from, however that environment was set.
+func TestCleanEnv(t *testing.T) {
+	t.Setenv("PATH", `C:\Users\x\evil;`+os.Getenv("PATH"))
+	t.Setenv("windir", `C:\Users\x\fakewin`)
+	t.Setenv("COR_ENABLE_PROFILING", "1")
+	t.Setenv("COMPLUS_Foo", "1")
+	t.Setenv("PSModulePath", `C:\Users\x\mods`)
+	t.Setenv("PHOSPHOR_KEEP", "yes")
+	got := map[string][]string{}
+	for _, kv := range CleanEnv() {
+		k, v, _ := strings.Cut(kv, "=")
+		got[strings.ToUpper(k)] = append(got[strings.ToUpper(k)], v)
+	}
+	for _, k := range []string{"COR_ENABLE_PROFILING", "COMPLUS_FOO", "PSMODULEPATH"} {
+		if _, ok := got[k]; ok {
+			t.Errorf("%s was passed on", k)
+		}
+	}
+	for _, k := range []string{"PATH", "WINDIR", "SYSTEMROOT", "COMSPEC"} {
+		if len(got[k]) != 1 {
+			t.Fatalf("%s appears %d times", k, len(got[k]))
+		}
+		if v := strings.ToLower(got[k][0]); strings.Contains(v, `\users\`) {
+			t.Errorf("%s=%s comes from the user's environment", k, got[k][0])
+		}
+	}
+	if got["PHOSPHOR_KEEP"] == nil {
+		t.Error("an ordinary variable was dropped")
 	}
 }

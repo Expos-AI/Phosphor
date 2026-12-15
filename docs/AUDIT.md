@@ -1,4 +1,4 @@
-# Phosphor hardening audit (pre-1.0)
+# Phosphor hardening audit
 
 A file-by-file pass over the repository looking for bugs, races, leaks and Windows edge cases, and what was done about each one. Severity is about impact on a user: **High** can crash Phosphor, lose the screen or open a security hole; **Medium** causes visible misbehaviour in a common situation; **Low** is an edge case or hygiene.
 
@@ -113,3 +113,44 @@ What the numbers say: garbage per second is down 98–99% and collections 20–4
 - **Not measurable here:** anything that needs Windows and a cooler (power events, Modern Standby, device notifications, HID on real devices, the 24-hour run, Task Manager CPU on a desktop CPU). Those are in [TESTING.md](TESTING.md). The code paths compile and pass `go vet` for Windows; they have not run on hardware yet.
 - **About the targets in the brief (under 35 MB, under 1% CPU):** Memory: the Phosphor process measured 25 MB on a sensor theme and 43 MB on the heaviest animated theme. Two things can't be counted inside that budget: the LibreHardwareMonitor sidecar is a separate `powershell.exe` hosting .NET, roughly 60–100 MB on its own (that's what keeps a crash in the sensor library out of Phosphor), and the WebView2 window processes exist only while the window is open. CPU: a sensor theme with gliding off measured 2.4% of one slow core, which is well under 1% of a desktop CPU in Task Manager terms; with gliding on (the default look) it is about 10% of that core. Animated glow themes are real drawing work (Reactor Core: about 35 ms per frame on this core, ~78% of it at 20 fps) and won't be under 1%; the refresh-rate settings are the lever there. **Needs hardware** to confirm in Task Manager (TESTING #12).
 - **C#-specific asks** in the brief (ArrayPool, GDI/Direct2D/SkiaSharp) don't apply literally: Phosphor is Go with a pure-Go renderer. The arena and reused buffers are the equivalent of pooling; GDI is used only for screen capture, and every GDI object is released per call.
+
+## 7. Second audit (1.6.1): administrator rights and input from outside
+
+A second full pass, aimed at the place a program that runs elevated is most exposed: everything it touches that a program *without* elevation can influence. Phosphor runs as administrator (it needs that for the sensors and for USB repair), so any program the user runs, with ordinary rights, can try to steer it through the files, folders, environment, network answers and devices it reads. Every file in the repository was read; parsers of outside input were fuzzed (below).
+
+| ID | Sev | Where | Finding | Fix |
+|---|---|---|---|---|
+| S1 | High | `internal/app`, `internal/logx`, `cmd/phosphor` | Settings, themes, logs, the crash log, uploads, imports, theme copies, deletes and renames, the FrostPanel migration and the theme export were all done with administrator rights in `%APPDATA%\Phosphor` and `%TEMP%`, folders any program the user runs can change. Such a program can swap a folder for a junction or a file for a link, and Phosphor would then write, append to, empty, rename, delete or read a file of its choosing anywhere on the PC (a classic local privilege escalation). | All of that now runs through `lowpriv.AsUser`, which does the file work on a thread wearing the user's own token (the same restricted, medium-integrity token ffmpeg and the browser already run with). A link then gets nothing the planting program couldn't do itself. Phosphor's own files (`%ProgramData%\Phosphor`) are still handled with admin rights. If the token can't be built, the file work isn't done rather than done elevated. Tested on Windows in CI: inside `AsUser` an administrators-only folder is closed, new files belong to the user, nested calls keep the token, and rights come back afterwards, after a panic too. |
+| S2 | High | `cmd/phosphor/sensorsetup_windows.go` | The PawnIO installer downloaded from GitHub was run as administrator on the strength of HTTPS and the host allow-list alone. | It now runs only if Windows trusts its Authenticode signature and the certificate that made the signature (the one the signature names, not any certificate carried in the file) is namazso's. Otherwise setup stops and says to install PawnIO from pawnio.eu. |
+| S3 | Medium | `internal/secdir` | Programs Phosphor starts elevated (PowerShell, schtasks, pnputil, the PawnIO installer) inherited `PATH`, `windir`, `SystemRoot`, `ComSpec` and `TEMP` from `HKCU\Environment`, which any program can edit: a DLL looked up along `PATH`, or one an installer unpacks to `%TEMP%`, could be swapped in and run as administrator. pnputil got the whole environment unfiltered. | `CleanEnv` sets `PATH` to the Windows folders only, points `windir`, `SystemRoot` and `ComSpec` at Windows itself and `TEMP`/`TMP` at the protected folder, and pnputil gets it too. |
+| S4 | Medium | `internal/secdir.Trusted` | Anything under Program Files counted as safe to load elevated (the sensor library, `pwsh.exe`, `nvml.dll`), but some programs open their own folder in Program Files to every user. | A file there must also be closed to the user: the file, the DLLs next to it, its folder, and every folder on the way to it are checked by asking, with the user's token, for each right that would let them change it. |
+| S5 | Medium | `internal/app/server.go` | A theme zip could carry a file named like a device (`NUL .mp4`, `COM¹.png`): the zip filter missed what the renderer's own name check catches, and the import would write to the device. Theme names had no device check at all (`CON`, `COM1`). Found by fuzzing. | Zip names go through the renderer's check too; theme names can't be device names. |
+| S6 | Low | `cmd/phosphor`, `internal/app` | When the window can't open, the browser fallback opened an address with the token in it, so the browser's history kept it for any program to read. | The browser gets a one-time code (valid for a minute, spent on first use, only from the page's own origin), which the page trades for the token. |
+| S7 | Low | `cmd/phosphor/sensorsetup_windows.go`, `internal/lhmget` | Redirects were checked only after being followed; the installer download had no size limit; a package's DLLs had a per-file limit but none in total. | Redirects off the allow-list are refused before they are followed; the installer is capped at 64 MB, a package at 128 MB and its unpacked DLLs at 512 MB. |
+| S8 | Low | `cmd/phosphor` | "Close conflicting apps" and the FrostPanel migration closed matching programs in every logon session, including another signed-in user's. | Only programs in Phosphor's own session are closed. |
+| S9 | Low | `internal/render/fonts.go` | Fonts were read whole, with admin rights, from the user's own fonts folder. | Read with the user's rights and capped at 128 MB. |
+| S10 | Low | `internal/app/config.go` | A long weather place could be cut in the middle of a letter, leaving invalid text in the settings. Found by fuzzing. | Cut at a character boundary. |
+| S11 | Medium | `.github/workflows/build.yml` | The Windows-only code (the protected folder, dropping rights, the USB transports) was never tested: CI ran on Linux only. The single job that built and tested also held write access to publish releases. | A Windows job runs the whole test suite on an elevated runner. Build and test run read-only; publishing is a separate job that runs no build code, needs the Windows tests to pass, and checks the files against their checksums first. Checkouts no longer keep the token. The link, app and sensor packages run under the race detector in CI (the renderer passes it too, but takes 8 minutes there, so it is run by hand). |
+
+### Fuzzing
+
+New fuzz targets, each run for minutes here and kept as regression tests (their seeds run with every `go test`):
+
+| Target | Input | Result |
+|---|---|---|
+| `panel.FuzzHandshake` | made-up replies to every driver's handshake (bulk, HID, feature reports, SCSI) | 350,000+ runs, no panic, no absurd screen size |
+| `render.FuzzThemeRender` | any `theme.json`, drawn at random sizes | 280,000+ runs, no panic |
+| `app.FuzzThemeZip`, `app.FuzzSafeZipName` | theme zips and the names in them | found S5 |
+| `app.FuzzConfig` | any `config.json` | found S10 |
+| `lhmget.FuzzPackage`, `lhmget.FuzzVersion` | NuGet packages and version ranges | no panic; nothing written outside the target folder |
+| `sensors.FuzzLHMRows` | anything the sensor helper prints | no panic |
+
+### Checked and fine
+
+The local UI server (loopback only, Host check, per-run token compared in constant time, Origin check on changes, POST-only actions, strict content policy, every value the page shows from a theme or the server escaped); the protected folder's permissions check; DLL loading only from System32; ffmpeg, Explorer and the browser started with the user's token; the NuGet unpacker (flat names only, no drive or stream names, link checks before the swap); the sensor script written to the protected folder; image, GIF and theme size limits; the USB repair touching only the screen's own device; the Aura controller's packet sizes; logs on one line each.
+
+### What is left
+
+- **Packages aren't pinned.** The sensor library (LibreHardwareMonitorLib and its dependencies) comes from NuGet over HTTPS from an allow-listed host and lands in the protected folder, but its hashes aren't pinned, so a compromised NuGet package would be trusted. Pinning means a Phosphor release for every library update; it is the next step if that trade is wanted.
+- **The window's own browser profile** (WebView2) lives in `%APPDATA%\Phosphor\webview`, a folder the user can change. Phosphor never puts the token in an address there, and the token gives no administrator abilities on its own after this audit, but the profile is outside Phosphor's control.
+- **Needs Windows to confirm beyond CI:** the `AsUser` paths against a real install (settings, themes, import/export, logs, migration from FrostPanel) and the PawnIO signature check against the real installer. Steps are in [TESTING.md](TESTING.md) (#14).

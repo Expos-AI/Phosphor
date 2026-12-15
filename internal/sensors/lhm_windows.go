@@ -419,16 +419,13 @@ func shells() []string {
 	return out
 }
 
-// psEnv is the environment for a PowerShell child: no profiler hooks, and
-// modules only from PowerShell's own folder, so one planted in the user's
-// Documents can't stand in for a cmdlet.
+// psEnv is the environment for a PowerShell child: CleanEnv's (no profiler
+// hooks, system PATH, and a protected temp folder, which matters because
+// Add-Type compiles through it and loads the result), and modules only from
+// PowerShell's own folder, so one planted in the user's Documents can't
+// stand in for a cmdlet.
 func psEnv(shell string, extra ...string) []string {
 	env := append(secdir.CleanEnv(), "PSModulePath="+filepath.Join(filepath.Dir(shell), "Modules"))
-	// Add-Type compiles through the temp folder and loads the result; the
-	// user's own Temp can be written by any program.
-	if tmp, err := secdir.Sub("tmp"); err == nil {
-		env = append(env, "TEMP="+tmp, "TMP="+tmp)
-	}
 	return append(env, extra...)
 }
 

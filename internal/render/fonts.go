@@ -2,6 +2,7 @@ package render
 
 import (
 	"embed"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -109,7 +110,7 @@ func (f *Fonts) scan(dir string) {
 // here meant loading all of C:\Windows\Fonts (often hundreds of MB) into
 // memory at every start, just to list names.
 func fontName(path, ext string) string {
-	fh, err := os.Open(path)
+	fh, err := openAsUser(path) // the user's own fonts folder is theirs to change
 	if err != nil {
 		return ""
 	}
@@ -222,9 +223,17 @@ func (fc *faceCache) face(name string, size float64) font.Face {
 	return face
 }
 
+// maxFontFile is far above any real font (the largest CJK ones are ~30 MB).
+const maxFontFile = 128 << 20
+
 func parseFontFile(p string) *opentype.Font {
-	data, err := os.ReadFile(p)
+	f, err := openAsUser(p)
 	if err != nil {
+		return nil
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxFontFile+1))
+	f.Close()
+	if err != nil || len(data) > maxFontFile {
 		return nil
 	}
 	var ft *opentype.Font

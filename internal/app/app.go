@@ -17,12 +17,13 @@ import (
 	"time"
 
 	"github.com/Expos-AI/phosphor/internal/logx"
+	"github.com/Expos-AI/phosphor/internal/lowpriv"
 	"github.com/Expos-AI/phosphor/internal/panel"
 	"github.com/Expos-AI/phosphor/internal/render"
 	"github.com/Expos-AI/phosphor/internal/sensors"
 )
 
-const Version = "1.6.0"
+const Version = "1.6.1"
 
 // Platform is the OS-specific glue the app needs.
 type Platform interface {
@@ -194,7 +195,15 @@ func (a *App) Wake() {
 	}
 }
 
+// Themes and settings live in the user's %APPDATA%, which any program the
+// user runs can change: every file operation on them goes through
+// lowpriv.AsUser, so a planted junction or link gets Phosphor's
+// administrator rights nowhere.
 func (a *App) installPresets() error {
+	return lowpriv.AsUser(a.installPresetsAsUser)
+}
+
+func (a *App) installPresetsAsUser() error {
 	if err := os.MkdirAll(a.ThemesDir, 0o755); err != nil {
 		return err
 	}
@@ -221,12 +230,18 @@ func (a *App) installPresets() error {
 func (a *App) RestorePresets() error {
 	a.saveMu.Lock()
 	defer a.saveMu.Unlock()
-	for _, t := range render.Presets() {
-		t.Dir = filepath.Join(a.ThemesDir, t.Name)
-		if err := t.Save(); err != nil {
-			_ = a.reloadThemesLocked() // some were rewritten already
-			return err
+	err := lowpriv.AsUser(func() error {
+		for _, t := range render.Presets() {
+			t.Dir = filepath.Join(a.ThemesDir, t.Name)
+			if err := t.Save(); err != nil {
+				return err
+			}
 		}
+		return nil
+	})
+	if err != nil {
+		_ = a.reloadThemesLocked() // some were rewritten already
+		return err
 	}
 	logx.Info("built-in themes restored")
 	return a.reloadThemesLocked()
@@ -241,22 +256,28 @@ func (a *App) reloadThemes() error {
 // reloadThemesLocked rereads the themes folder. The caller holds saveMu, so
 // no save can land between the scan and the swap.
 func (a *App) reloadThemesLocked() error {
-	entries, err := os.ReadDir(a.ThemesDir)
+	m := map[string]*render.Theme{}
+	err := lowpriv.AsUser(func() error {
+		entries, err := os.ReadDir(a.ThemesDir)
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			t, err := render.Load(filepath.Join(a.ThemesDir, e.Name()))
+			if err != nil {
+				logx.Warn("theme %q skipped: %v", e.Name(), err)
+				continue
+			}
+			t.Name = e.Name() // the folder name is the identity
+			m[e.Name()] = t
+		}
+		return nil
+	})
 	if err != nil {
 		return err
-	}
-	m := map[string]*render.Theme{}
-	for _, e := range entries {
-		if !e.IsDir() {
-			continue
-		}
-		t, err := render.Load(filepath.Join(a.ThemesDir, e.Name()))
-		if err != nil {
-			logx.Warn("theme %q skipped: %v", e.Name(), err)
-			continue
-		}
-		t.Name = e.Name() // the folder name is the identity
-		m[e.Name()] = t
 	}
 	a.mu.Lock()
 	a.themes = m
@@ -296,6 +317,9 @@ func cleanName(n string) (string, error) {
 	if n == "" || len(n) > 60 {
 		return "", fmt.Errorf("invalid theme name")
 	}
+	if render.DeviceName(n) {
+		return "", fmt.Errorf("%q is a name Windows keeps for a device; pick another", n)
+	}
 	return n, nil
 }
 
@@ -315,7 +339,7 @@ func (a *App) saveThemeLocked(name string, t *render.Theme) error {
 	t.Name = name
 	t.Dir = filepath.Join(a.ThemesDir, name)
 	t.Normalize()
-	if err := t.Save(); err != nil {
+	if err := lowpriv.AsUser(t.Save); err != nil {
 		return err
 	}
 	a.mu.Lock()
@@ -330,7 +354,10 @@ func (a *App) saveThemeLocked(name string, t *render.Theme) error {
 // there yet, so a failed create knows it may remove what it made.
 func (a *App) newThemeDir(name string) (dir string, fresh bool) {
 	dir = filepath.Join(a.ThemesDir, name)
-	_, err := os.Lstat(dir)
+	var err error
+	if lowpriv.AsUser(func() error { _, err = os.Lstat(dir); return nil }) != nil {
+		return dir, false
+	}
 	return dir, os.IsNotExist(err)
 }
 
@@ -349,7 +376,7 @@ func (a *App) CopyTheme(from, name string) (string, error) {
 	var t *render.Theme
 	if src, ok := a.Theme(from); ok {
 		t = src
-		err = copyDir(src.Dir, dir)
+		err = lowpriv.AsUser(func() error { return copyDir(src.Dir, dir) })
 	} else {
 		t = &render.Theme{Width: 480, Height: 480}
 	}
@@ -358,7 +385,7 @@ func (a *App) CopyTheme(from, name string) (string, error) {
 	}
 	if err != nil {
 		if fresh {
-			os.RemoveAll(dir) // don't leave half a theme behind
+			_ = lowpriv.AsUser(func() error { return os.RemoveAll(dir) }) // don't leave half a theme behind
 		}
 		return "", err
 	}
@@ -398,7 +425,7 @@ func (a *App) deleteTheme(name string) (next string, err error) {
 	if n <= 1 {
 		return "", fmt.Errorf("can't delete the last theme")
 	}
-	if err := os.RemoveAll(t.Dir); err != nil {
+	if err := lowpriv.AsUser(func() error { return os.RemoveAll(t.Dir) }); err != nil {
 		// Part of the folder may be gone: show what is really left.
 		if rerr := a.reloadThemesLocked(); rerr != nil {
 			logx.Warn("themes: %v", rerr)
@@ -447,7 +474,7 @@ func (a *App) renameThemeDir(from, to string) error {
 	if _, exists := a.Theme(to); exists {
 		return fmt.Errorf("a theme called %q already exists", to)
 	}
-	if err := os.Rename(t.Dir, filepath.Join(a.ThemesDir, to)); err != nil {
+	if err := lowpriv.AsUser(func() error { return os.Rename(t.Dir, filepath.Join(a.ThemesDir, to)) }); err != nil {
 		return err
 	}
 	return a.reloadThemesLocked()

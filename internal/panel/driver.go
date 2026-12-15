@@ -225,3 +225,7 @@ func readStream(t Transport, ep byte, n int, timeout time.Duration) ([]byte, err
 	}
 	return out, nil
 }
+
+// sleep is time.Sleep; tests replace it to run handshakes without the waits
+// real panels need.
+var sleep = time.Sleep

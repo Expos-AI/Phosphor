@@ -2,6 +2,17 @@
 // ---------- plumbing ----------
 const qs = new URLSearchParams(location.search);
 if (qs.get('t')) { sessionStorage.setItem('fp_t', qs.get('t')); history.replaceState(null, '', '/'); }
+// Opened in a browser: the address has a one-time code instead of the token
+// (browsers keep addresses in their history). Trade it before anything else.
+if (qs.get('c')) {
+  try {
+    const x = new XMLHttpRequest();
+    x.open('POST', '/api/redeem?c=' + encodeURIComponent(qs.get('c')), false);
+    x.send();
+    if (x.status === 200) sessionStorage.setItem('fp_t', JSON.parse(x.responseText));
+  } catch (e) { /* the page shows the "bad token" state */ }
+  history.replaceState(null, '', '/');
+}
 const TOKEN = sessionStorage.getItem('fp_t') || '';
 // Which screen the window is showing: 'main' or an extra screen's USB id.
 // Every API call carries it, so each screen has its own settings and themes.

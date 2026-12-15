@@ -16,6 +16,7 @@ import (
 
 	"github.com/Expos-AI/phosphor/internal/app"
 	"github.com/Expos-AI/phosphor/internal/logx"
+	"github.com/Expos-AI/phosphor/internal/lowpriv"
 	"github.com/Expos-AI/phosphor/internal/panel"
 	"github.com/Expos-AI/phosphor/internal/render"
 	"github.com/Expos-AI/phosphor/internal/sensors"
@@ -263,7 +264,7 @@ func (m *screenManager) run(ctx context.Context, e *extraScreen) error {
 			c.LHMPath = lhm
 		})
 	}
-	_ = os.Remove(filepath.Join(dir, "ui.url")) // older builds left the address where any program could read it
+	_ = lowpriv.AsUser(func() error { return os.Remove(filepath.Join(dir, "ui.url")) }) // older builds left the address where any program could read it
 	// Registered under the lock drop takes, so a removal that came in while
 	// the App was loading can't be followed by a late AddDisplay.
 	m.mu.Lock()

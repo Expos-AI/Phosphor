@@ -22,6 +22,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/Expos-AI/phosphor/internal/lowpriv"
 )
 
 // Owner and group Administrators; a protected DACL (no inheritance from
@@ -161,7 +163,8 @@ func lockedDown(h windows.Handle, owner bool) bool {
 
 // Trusted reports whether a file may be loaded or run by the elevated
 // process: it must sit in the protected folder or in Program Files, which a
-// program can't write without elevation. The Windows folder is not on the
+// program can't write without elevation, and neither it, the DLLs next to
+// it nor any folder on the way to it may be open to the user. The Windows folder is not on the
 // list: it has subfolders any user can write (Temp, Tasks, tracing). System
 // programs are named by their full path with System instead.
 // Not elevated, everything is as trusted as the process itself.
@@ -194,7 +197,10 @@ func Trusted(path string) bool {
 			r = real
 		}
 		if rel, err := filepath.Rel(r, abs); err == nil && filepath.IsLocal(rel) {
-			return true
+			// Program Files is closed to users, but programs installed in
+			// it sometimes open their own folder up: check this file's
+			// folder and the way to it too.
+			return !lowpriv.UserCanChange(abs)
 		}
 	}
 	return false
@@ -211,10 +217,35 @@ func System(name ...string) string {
 	return filepath.Join(append([]string{d}, name...)...)
 }
 
-// CleanEnv returns the process environment without the variables that make
-// a child process load code: the .NET profiler hooks and PowerShell's module
-// path (user folders come first in it by default).
+// CleanEnv returns the environment for a program Phosphor starts with its
+// administrator rights. Phosphor's own environment comes partly from
+// HKCU\Environment, which any program the user runs can edit, so:
+//
+//   - the variables that make a child load code are dropped: the .NET
+//     profiler hooks, PowerShell's module path (user folders come first in
+//     it) and the compatibility layer;
+//   - PATH is the system's folders only, so a DLL a child looks for along
+//     PATH can't come from a folder the user can write;
+//   - SystemRoot, windir and ComSpec point at Windows itself: programs build
+//     paths to load from with them;
+//   - TEMP and TMP are the protected folder's tmp, so an installer that
+//     unpacks its helper DLLs there doesn't unpack them where another
+//     program can swap them.
 func CleanEnv() []string {
+	win, err := windows.GetWindowsDirectory()
+	if err != nil {
+		win = `C:\Windows`
+	}
+	sys := System()
+	set := map[string]string{
+		"PATH":       strings.Join([]string{sys, win, filepath.Join(sys, "Wbem"), filepath.Join(sys, `WindowsPowerShell\v1.0`)}, ";"),
+		"SYSTEMROOT": win,
+		"WINDIR":     win,
+		"COMSPEC":    filepath.Join(sys, "cmd.exe"),
+	}
+	if tmp, err := Sub("tmp"); err == nil {
+		set["TEMP"], set["TMP"] = tmp, tmp
+	}
 	var out []string
 	for _, kv := range os.Environ() {
 		k, _, _ := strings.Cut(kv, "=")
@@ -223,7 +254,15 @@ func CleanEnv() []string {
 			strings.HasPrefix(u, "DOTNET_") || u == "PSMODULEPATH" || u == "__COMPAT_LAYER" {
 			continue
 		}
+		if _, ok := set[u]; ok {
+			continue
+		}
 		out = append(out, kv)
+	}
+	for _, k := range []string{"PATH", "SystemRoot", "windir", "ComSpec", "TEMP", "TMP"} {
+		if v, ok := set[strings.ToUpper(k)]; ok {
+			out = append(out, k+"="+v)
+		}
 	}
 	return out
 }
