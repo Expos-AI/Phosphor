@@ -62,7 +62,7 @@ Smooth gauges, warning values that pulse, glitch/fade/slide/wipe transitions, a 
 
 1. Close TRCC (or NZXT CAM / iCUE) and turn off its startup entry. Only one program can talk to the screen.
 2. Grab `Phosphor-windows-x64.zip` from [Releases](https://github.com/Expos-AI/phosphor/releases/latest) and unzip it.
-3. Run `Phosphor.exe`. It needs admin to repair the USB device and read CPU temps (same as TRCC). It isn't code signed, so SmartScreen will probably complain: More info > Run anyway. Releases are built by GitHub Actions from this repo and have SHA-256 checksums.
+3. Run `Phosphor.exe`. It needs admin to repair the USB device and read CPU temps (same as TRCC). It isn't code signed, so SmartScreen will probably complain: More info > Run anyway. Releases are built by GitHub Actions from this repo, with SHA-256 checksums and a signed build provenance you can check with `gh attestation verify Phosphor-windows-x64.zip --repo Expos-AI/Phosphor`.
 4. Click **Set up automatically** in the yellow banner. That downloads LibreHardwareMonitor from NuGet and the PawnIO driver from GitHub. This is the only time the app goes online.
 5. Turn on Settings > Start with Windows. It starts Phosphor with admin rights at sign-in, without a UAC prompt every time. The task runs a copy of the exe kept in `%ProgramData%\Phosphor\bin`, a folder only administrators can write, so nothing can swap the exe that starts with admin rights. The copy is refreshed whenever you run a different `Phosphor.exe` yourself, and removed when you turn the setting off.
 
@@ -146,11 +146,16 @@ go run -mod=vendor ./cmd/phosphor
 go run -mod=vendor ./cmd/phosphor -soak 10m -theme "Dual Rings"
 
 go test -mod=vendor ./...
+
+# fuzz a parser of outside input (others: FuzzThemeZip, FuzzConfig, FuzzPackage, FuzzLHMRows)
+go test -mod=vendor ./internal/render -run XXX -fuzz FuzzThemeRender -fuzztime 1m
 ```
+
+Every push and pull request runs the tests on Linux (with the race detector) and on Windows as administrator, where the code that drops admin rights is exercised.
 
 Before a release, the hardware checks in [docs/TESTING.md](docs/TESTING.md) (sleep/wake, Modern Standby, USB replug, RGB software conflicts, 24-hour soak) are run on a real cooler.
 
-Layout: `internal/panel` USB protocol and reconnect logic, `internal/render` renderer and themes, `internal/sensors` sensor readers, `internal/lhmget` NuGet downloader, `internal/app` app core and web UI, `cmd/phosphor` tray, window and Windows stuff.
+Layout: `internal/panel` USB protocol and reconnect logic, `internal/render` renderer and themes, `internal/sensors` sensor readers, `internal/lhmget` NuGet downloader, `internal/app` app core and web UI, `internal/secdir` the admin-only `%ProgramData%\Phosphor` folder and clean environment for elevated children, `internal/lowpriv` running things with the user's rights instead of admin, `internal/aura` ASUS Aura lighting, `internal/logx` logs and crash capture, `cmd/phosphor` tray, window and Windows stuff.
 
 ## Credits
 
