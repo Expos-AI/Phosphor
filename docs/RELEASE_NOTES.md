@@ -1,3 +1,8 @@
+## Phosphor 1.6.2 (beta)
+
+- **The Phosphor logo is back in the tray and the window.** Since 1.5.2 the tray, the window's title bar and the taskbar showed Windows' generic program icon instead of Phosphor's (the icon was stored under a name the app didn't look for). The build now checks for it, so it can't go missing again.
+- **A sharper icon at small sizes.** The tray, title bar and Explorer's list views get versions drawn for 16 to 48 pixels, at your display's scale, instead of the big artwork shrunk into a blur.
+
 ## Phosphor 1.6.1 (beta)
 
 A security release. Nothing to do after updating.

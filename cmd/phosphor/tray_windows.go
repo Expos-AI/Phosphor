@@ -37,6 +37,10 @@ var (
 	pRegisterWindowMsg   = user32.NewProc("RegisterWindowMessageW")
 	pMessageBox          = user32.NewProc("MessageBoxW")
 	pSetDpiAwarenessCtx  = user32.NewProc("SetProcessDpiAwarenessContext")
+	pSendMessage         = user32.NewProc("SendMessageW")
+	pGetSystemMetrics    = user32.NewProc("GetSystemMetrics")
+	pGetSysMetricsForDpi = user32.NewProc("GetSystemMetricsForDpi")
+	pGetDpiForSystem     = user32.NewProc("GetDpiForSystem")
 	pShellNotifyIcon     = shell32.NewProc("Shell_NotifyIconW")
 	pGetModuleHandle     = kernel32.NewProc("GetModuleHandleW")
 
@@ -109,7 +113,7 @@ const (
 	nifTip    = 0x4
 	nifInfo   = 0x10
 
-	appIconID = 2 // rsrc: manifest is resource 1, the icon group 2
+	appIconID = 2 // the icon group's resource ID ("#2" in build/winres.json)
 )
 
 type wndClassEx struct {
@@ -216,12 +220,9 @@ func (t *Tray) Run() {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	inst, _, _ := pGetModuleHandle.Call(0)
-	icon, _, _ := pLoadImage.Call(inst, appIconID, 1 /*IMAGE_ICON*/, 0, 0, 0x40|0x8000 /*LR_DEFAULTSIZE|LR_SHARED*/)
-	if icon == 0 {
-		icon, _, _ = pLoadIcon.Call(0, 32512) // IDI_APPLICATION
-	}
+	icon := appIcon(smCxSmIcon)
 	t.iconMu.Lock()
-	t.icon = windows.Handle(icon)
+	t.icon = icon
 	t.iconMu.Unlock()
 	t.taskbarMsg = uint32(must(pRegisterWindowMsg.Call(uintptr(unsafe.Pointer(u16("TaskbarCreated"))))))
 
@@ -246,6 +247,39 @@ func (t *Tray) Run() {
 		pTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
 		pDispatchMessage.Call(uintptr(unsafe.Pointer(&m)))
 	}
+}
+
+const (
+	smCxIcon   = 11 // SM_CXICON: taskbar and Alt+Tab
+	smCxSmIcon = 49 // SM_CXSMICON: tray and title bar
+)
+
+// appIcon loads Phosphor's icon at the size Windows uses for metric at the
+// screen's scale (16 px at 100%, 24 at 150%, 32 at 200%...). Asking for the
+// exact size makes Windows pick the matching image from the icon, each of
+// which is drawn for its size, instead of shrinking a big one into a blur.
+func appIcon(metric uintptr) windows.Handle {
+	size, _, _ := pGetSystemMetrics.Call(metric)
+	if pGetDpiForSystem.Find() == nil && pGetSysMetricsForDpi.Find() == nil {
+		dpi, _, _ := pGetDpiForSystem.Call()
+		if s, _, _ := pGetSysMetricsForDpi.Call(metric, dpi); s != 0 {
+			size = s
+		}
+	}
+	inst, _, _ := pGetModuleHandle.Call(0)
+	icon, _, _ := pLoadImage.Call(inst, appIconID, 1 /*IMAGE_ICON*/, size, size, 0)
+	if icon == 0 {
+		icon, _, _ = pLoadIcon.Call(0, 32512) // IDI_APPLICATION
+	}
+	return windows.Handle(icon)
+}
+
+// setWindowIcons gives a window Phosphor's icon at the title bar's size and
+// the taskbar's, each from its own image.
+func setWindowIcons(hwnd uintptr) {
+	const wmSetIcon, iconSmall, iconBig = 0x80, 0, 1
+	pSendMessage.Call(hwnd, wmSetIcon, iconSmall, uintptr(appIcon(smCxSmIcon)))
+	pSendMessage.Call(hwnd, wmSetIcon, iconBig, uintptr(appIcon(smCxIcon)))
 }
 
 func (t *Tray) addIcon() {

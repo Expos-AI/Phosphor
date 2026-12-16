@@ -481,6 +481,7 @@ func (w *window) host(done chan<- bool) {
 	if late {
 		wv.Destroy()
 	} else {
+		setWindowIcons(uintptr(wv.Window()))
 		page := w.url
 		if u, err := url.Parse(w.url); err == nil {
 			origin := u.Scheme + "://" + u.Host
