@@ -137,7 +137,7 @@ func (httpLog) Write(p []byte) (int, error) {
 
 // csp lets the page load only its own files. Styles also allow inline
 // because app.js builds elements with style="" attributes; scripts don't.
-const csp = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; " +
+const csp = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src blob:; " +
 	"connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 
 // secHeaders puts the security headers on every response, errors included.
@@ -649,6 +649,17 @@ func (s *Server) themes(w http.ResponseWriter, r *http.Request, a *App, parts []
 			return
 		}
 		writeJSON(w, fname)
+	case sub == "clip" && r.Method == http.MethodGet:
+		cw, ch, fps := clipTarget(a)
+		writeJSON(w, map[string]any{"width": cw, "height": ch, "fps": fps, "ffmpeg": a.ffmpeg(a.Config().FFmpegPath) != "",
+			"maxSeconds": render.MaxClipSeconds})
+	case sub == "clip" && r.Method == http.MethodPost:
+		fname, err := s.makeClip(r, a, t)
+		if err != nil {
+			httpErr(w, 400, err)
+			return
+		}
+		writeJSON(w, fname)
 	case sub == "media" && r.Method == http.MethodGet:
 		var entries []os.DirEntry
 		_ = lowpriv.AsUser(func() error { entries, _ = os.ReadDir(t.Dir); return nil })
@@ -750,6 +761,102 @@ func (s *Server) upload(r *http.Request, a *App, t *render.Theme) (string, error
 		return "", err
 	}
 	logx.Info("media uploaded to %q: %q", t.Name, fname)
+	a.Wake()
+	return fname, nil
+}
+
+// clipTarget is what a video clip is cut to: the screen's canvas in its
+// current orientation, at the video frame rate.
+func clipTarget(a *App) (w, h, fps int) {
+	cfg := a.Config()
+	p, _ := a.ScreenProfile()
+	w, h = p.CanvasSize(cfg.Orientation)
+	if w < 8 || h < 8 {
+		w, h = 480, 480
+	}
+	fps = cfg.VideoFPS
+	if fps <= 0 {
+		fps = 24
+	}
+	return w, h, fps
+}
+
+var videoExt = map[string]bool{".mp4": true, ".mov": true, ".webm": true, ".mkv": true, ".avi": true}
+
+// makeClip cuts an uploaded video (already in the theme folder) to the part
+// the user picked, framed for the screen, and returns the new file's name.
+// The full-length upload is removed unless asked to keep it.
+func (s *Server) makeClip(r *http.Request, a *App, t *render.Theme) (string, error) {
+	var req struct {
+		Src        string  `json:"src"`
+		Start      float64 `json:"start"`
+		End        float64 `json:"end"`
+		Fit        string  `json:"fit"`
+		PanX       float64 `json:"panX"`
+		PanY       float64 `json:"panY"`
+		Zoom       float64 `json:"zoom"`
+		KeepSource bool    `json:"keepSource"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
+		return "", err
+	}
+	if !videoExt[strings.ToLower(filepath.Ext(req.Src))] {
+		return "", fmt.Errorf("%q is not a video", req.Src)
+	}
+	src, ok := t.SafeMediaPath(req.Src)
+	if !ok {
+		return "", fmt.Errorf("bad file name")
+	}
+	stem := badName.ReplaceAllString(strings.TrimSuffix(req.Src, filepath.Ext(req.Src)), "_")
+	stem = strings.TrimSuffix(stem, "-full")
+	if len(stem) > 40 {
+		stem = stem[:40]
+	}
+	// A new name each time: the player keys on the file name, so reusing one
+	// would keep showing the old clip.
+	var fname, dst string
+	_ = lowpriv.AsUser(func() error {
+		for i := 1; i < 1000; i++ {
+			n := fmt.Sprintf("%s-clip%d.mp4", stem, i)
+			if p, ok := t.SafeMediaPath(n); ok {
+				if _, err := os.Stat(p); os.IsNotExist(err) {
+					fname, dst = n, p
+					return nil
+				}
+			}
+		}
+		return nil
+	})
+	if dst == "" {
+		return "", fmt.Errorf("could not pick a name for the clip")
+	}
+	w, h, fps := clipTarget(a)
+	spec := render.ClipSpec{Start: req.Start, End: req.End, W: w, H: h, FPS: fps, Fit: req.Fit,
+		PanX: req.PanX, PanY: req.PanY, Zoom: req.Zoom}
+	tmp := dst + ".tmp"
+	logx.Info("clip: %q %.2f-%.2fs -> %q (%dx%d@%d, %s)", req.Src, req.Start, req.End, fname, w, h, fps, req.Fit)
+	if err := render.MakeClip(r.Context(), a.ffmpeg(a.Config().FFmpegPath), src, tmp, spec); err != nil {
+		_ = lowpriv.AsUser(func() error { return os.Remove(tmp) })
+		logx.Warn("clip failed: %v", err)
+		return "", err
+	}
+	err := lowpriv.AsUser(func() error {
+		if err := os.Rename(tmp, dst); err != nil {
+			os.Remove(tmp)
+			return err
+		}
+		if !req.KeepSource {
+			// The full-length upload was only the clip's source. Nothing plays
+			// it yet, so a failed remove just leaves an extra file.
+			if err := os.Remove(src); err != nil && !os.IsNotExist(err) {
+				logx.Warn("clip: source not removed: %v", err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
 	a.Wake()
 	return fname, nil
 }

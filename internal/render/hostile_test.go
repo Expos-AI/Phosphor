@@ -45,6 +45,20 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	case "hang":
 		time.Sleep(time.Hour)
+	case "clipok", "clipnox264": // MakeClip: the output file gets the arguments
+		args := os.Args[1:]
+		if mode == "clipnox264" {
+			for _, a := range args {
+				if a == "libx264" {
+					fmt.Fprintln(os.Stderr, "[vost#0:0 @ 000001d2c3b4a5f6] Unknown encoder 'libx264'")
+					os.Exit(1)
+				}
+			}
+		}
+		if err := os.WriteFile(args[len(args)-1], []byte(strings.Join(args, "\n")), 0o644); err != nil {
+			os.Exit(2)
+		}
+		os.Exit(0)
 	}
 	os.Exit(m.Run())
 }

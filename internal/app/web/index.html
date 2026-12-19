@@ -84,6 +84,7 @@
       <button class="btn small" id="edRename">Rename</button>
       <button class="btn small" id="edExport">Export</button>
       <button class="btn small danger" id="edDelete">Delete</button>
+      <label class="btn small primary" id="edVideo" title="Or drop a video anywhere on the editor">🎬 Video background<input type="file" id="edVideoFile" accept="video/*,.mkv,.avi,.mov,.webm" hidden></label>
       <span class="grow"></span>
       <span class="muted" id="edSaved"></span>
     </div>
@@ -213,6 +214,49 @@
   </section>
 </main>
 <div id="toast"></div>
+<div id="dropHint"><div>Drop the video to put it on your screen</div></div>
+
+<!-- VIDEO CLIP PICKER -->
+<dialog id="clipDlg">
+  <div class="clip-head"><h3>Video background</h3><span class="muted small" id="clipFile"></span><span class="grow"></span><button class="btn small" id="clipClose" title="Cancel">✕</button></div>
+  <div class="clip-body">
+    <div class="clip-left">
+      <div class="clip-frame" id="clipFrame" title="Drag to choose what stays on screen · scroll to zoom"><video id="clipVid" muted playsinline preload="auto"></video><div class="clip-novid" id="clipNoVid" hidden>This format can't be previewed here,<br>but it will still be cut correctly.</div></div>
+      <div class="muted small center" id="clipFrameHint">This is exactly what your screen will show · drag to reposition · scroll to zoom</div>
+    </div>
+    <div class="clip-right">
+      <div class="field">Fit
+        <div class="seg" id="clipFit"><button data-fit="cover" class="on">Fill screen</button><button data-fit="contain">Whole video</button><button data-fit="stretch">Stretch</button></div></div>
+      <label class="field" id="clipZoomRow">Zoom <span class="muted" id="clipZoomVal">1.0×</span><input type="range" id="clipZoom" min="1" max="3" step="0.05" value="1"></label>
+      <div class="field">Length
+        <div class="seg" id="clipLens"><button data-len="5">5 s</button><button data-len="10">10 s</button><button data-len="15" class="on">15 s</button><button data-len="30">30 s</button><button data-len="60">1 min</button></div></div>
+      <p class="muted small">Tip: shorter clips loop more smoothly and use less CPU.</p>
+    </div>
+  </div>
+  <div class="clip-time">
+    <div class="clip-track" id="clipTrack">
+      <div class="clip-sel" id="clipSel"></div>
+      <div class="clip-h" id="clipHS" title="Start"></div><div class="clip-h end" id="clipHE" title="End"></div>
+      <div class="clip-play" id="clipPlayhead"></div>
+    </div>
+    <div class="clip-ctrls">
+      <button class="btn small" id="clipPlay" title="Play the selected part (Space)">▶ Play</button>
+      <span class="clip-now" id="clipNow">0:00.0</span>
+      <span class="grow"></span>
+      <label class="clip-tf">Start <input type="text" id="clipStart" value="0:00.0" spellcheck="false"></label>
+      <button class="btn small" id="clipSetS" title="Start the clip at the playhead">⟦ Start here</button>
+      <label class="clip-tf">End <input type="text" id="clipEnd" value="0:15.0" spellcheck="false"></label>
+      <button class="btn small" id="clipSetE" title="End the clip at the playhead">End here ⟧</button>
+    </div>
+  </div>
+  <div class="clip-foot">
+    <span class="muted small" id="clipInfo"></span>
+    <span class="grow"></span>
+    <div class="clip-prog" id="clipProg" hidden><div id="clipProgBar"></div></div>
+    <button class="btn" id="clipCancel">Cancel</button>
+    <button class="btn primary" id="clipGo">Put it on my screen</button>
+  </div>
+</dialog>
 <div id="onboard" class="onboard" hidden>
   <div class="ob-card">
     <img class="ob-logo" src="logo.png" alt="">
