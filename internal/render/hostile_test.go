@@ -45,6 +45,9 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	case "hang":
 		time.Sleep(time.Hour)
+	case "clipempty": // MakeClip: ffmpeg's warning when -ss is past the end
+		fmt.Fprintln(os.Stderr, "Output file is empty, nothing was encoded")
+		os.Exit(0)
 	case "clipok", "clipnox264": // MakeClip: the output file gets the arguments
 		args := os.Args[1:]
 		if mode == "clipnox264" {

@@ -23,7 +23,7 @@ import (
 	"github.com/Expos-AI/phosphor/internal/sensors"
 )
 
-const Version = "1.6.2"
+const Version = "1.6.3"
 
 // Platform is the OS-specific glue the app needs.
 type Platform interface {
