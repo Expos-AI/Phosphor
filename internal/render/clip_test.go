@@ -127,3 +127,17 @@ func TestMakeClipRejects(t *testing.T) {
 		t.Errorf("ffmpeg failure: %v", err)
 	}
 }
+
+// A start past the end of the video makes ffmpeg write an empty file and
+// exit 0: that must be an error, not a blank background.
+func TestMakeClipEmptyOutput(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(t.TempDir(), "out.mp4")
+	err = MakeClip(context.Background(), exe, "clipempty", dst, ClipSpec{Start: 9999, End: 10010, W: 320, H: 240})
+	if err == nil || !strings.Contains(err.Error(), "past the end") {
+		t.Fatalf("got %v, want the past-the-end error", err)
+	}
+}

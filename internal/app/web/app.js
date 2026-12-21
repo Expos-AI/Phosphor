@@ -899,7 +899,7 @@ pollState();
 setInterval(pollState, 1000);
 
 // ---------- video clip picker: drop a video, pick the part, frame it, done ----------
-const VIDEO_EXT = ['mp4', 'mov', 'webm', 'mkv', 'avi', 'm4v'];
+const VIDEO_EXT = ['mp4', 'mov', 'webm', 'mkv', 'avi']; // what a theme folder takes
 const isVideoFile = f => f && (f.type.startsWith('video/') || VIDEO_EXT.includes((f.name.split('.').pop() || '').toLowerCase()));
 const CL = { file: null, url: '', dur: 0, start: 0, end: 15, fit: 'cover', zoom: 1, panX: 0.5, panY: 0.5, len: 15, info: null, busy: false, playing: false };
 const cv = () => $('#clipVid');

@@ -54,7 +54,7 @@ Smooth gauges, warning values that pulse, glitch/fade/slide/wipe transitions, a 
 
 **More than temps.** The Daily themes turn the screen into a desk display: time, date, a month or week calendar and the current weather next to your CPU and GPU temps. The calendar works offline; the weather is optional (Settings > Weather, from Open-Meteo, no account needed).
 
-**Make your own.** A drag-and-drop editor with a live preview: gauges, graphs, clocks, calendars, weather, text, images, GIF or video backgrounds, even a mirrored piece of your desktop. 8 fonts included, or use any you have installed. Share themes as .zip files.
+**Make your own.** A drag-and-drop editor with a live preview: gauges, graphs, clocks, calendars, weather, text, images, GIF or video backgrounds (drop in a video, pick the part you want and frame it for your screen), even a mirrored piece of your desktop. 8 fonts included, or use any you have installed. Share themes as .zip files.
 
 <img src="docs/media/app-editor.png" alt="Theme editor">
 

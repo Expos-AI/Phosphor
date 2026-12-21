@@ -1,3 +1,8 @@
+## Phosphor 1.6.3 (beta)
+
+- **Video backgrounds, the easy way** (by [@Yazan26](https://github.com/Yazan26), thank you!). Click **🎬 Video background** in the editor, or drop a video anywhere on the window. Pick the part you want on a timeline, frame it in a preview shaped like your screen (fill, whole video or stretch, drag to reposition, scroll to zoom), and press **Put it on my screen**. Phosphor cuts just that part at your screen's size and frame rate, so the screen plays a small file instead of decoding a full 1080p video on every loop. Needs ffmpeg (set it in Settings; TRCC's copy works).
+- A start time past the end of a video now gives a clear message instead of an empty background.
+
 ## Phosphor 1.6.2 (beta)
 
 - **The Phosphor logo is back in the tray and the window.** Since 1.5.2 the tray, the window's title bar and the taskbar showed Windows' generic program icon instead of Phosphor's (the icon was stored under a name the app didn't look for). The build now checks for it, so it can't go missing again.

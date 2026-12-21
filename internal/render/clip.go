@@ -61,7 +61,9 @@ func MakeClip(ctx context.Context, ffmpeg, src, dst string, c ClipSpec) error {
 			zw, zh, c.W, c.H, c.W, px, c.H, py)
 	}
 	vf += fmt.Sprintf(",setsar=1,fps=%d,format=yuv420p", c.FPS)
-	base := []string{"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+	// Warnings too: "Output file is empty" is one, and it is how a start past
+	// the end of the video shows up (ffmpeg still exits 0).
+	base := []string{"-hide_banner", "-loglevel", "warning", "-nostdin", "-y",
 		"-protocol_whitelist", "file,pipe",
 		"-ss", fmt.Sprintf("%.3f", c.Start), "-t", fmt.Sprintf("%.3f", dur), "-i", src,
 		"-an", "-sn", "-dn", "-map_metadata", "-1", "-vf", vf}
@@ -85,6 +87,9 @@ func MakeClip(ctx context.Context, ffmpeg, src, dst string, c ClipSpec) error {
 		cmd.Stderr = &stderr
 		err := cmd.Run()
 		if err == nil {
+			if strings.Contains(string(stderr.b), "Output file is empty") {
+				return fmt.Errorf("there is no video there: the start is past the end of the file")
+			}
 			return nil
 		}
 		msg := strings.TrimSpace(ffmpegAddr.ReplaceAllString(string(stderr.b), "]"))

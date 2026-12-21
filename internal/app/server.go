@@ -53,6 +53,8 @@ type Server struct {
 	mu    sync.Mutex
 	extra []display            // screens driven besides the main one
 	codes map[string]time.Time // one-time codes for BrowserURL, and when each expires
+
+	clipMu sync.Mutex // one clip cut at a time, from picking its name to putting it in place
 }
 
 // BrowserURL is the UI's address for a web browser. Unlike URL it doesn't
@@ -813,7 +815,10 @@ func (s *Server) makeClip(r *http.Request, a *App, t *render.Theme) (string, err
 		stem = stem[:40]
 	}
 	// A new name each time: the player keys on the file name, so reusing one
-	// would keep showing the old clip.
+	// would keep showing the old clip. The lock is held until the clip is in
+	// place, so two cuts can't pick the same name.
+	s.clipMu.Lock()
+	defer s.clipMu.Unlock()
 	var fname, dst string
 	_ = lowpriv.AsUser(func() error {
 		for i := 1; i < 1000; i++ {
