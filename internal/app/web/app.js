@@ -823,6 +823,7 @@ function renderProps() {
 
 async function upload(el, target) {
   const f = el.files[0]; if (!f) return;
+  if (sel === 'bg' && isVideoFile(f)) { el.value = ''; return openClip(f); } // pick the part and framing first
   const fd = new FormData(); fd.append('file', f);
   try {
     toast('Uploading ' + f.name + '…');
@@ -896,3 +897,274 @@ $('#obSkip').onclick = async () => {
 
 pollState();
 setInterval(pollState, 1000);
+
+// ---------- video clip picker: drop a video, pick the part, frame it, done ----------
+const VIDEO_EXT = ['mp4', 'mov', 'webm', 'mkv', 'avi', 'm4v'];
+const isVideoFile = f => f && (f.type.startsWith('video/') || VIDEO_EXT.includes((f.name.split('.').pop() || '').toLowerCase()));
+const CL = { file: null, url: '', dur: 0, start: 0, end: 15, fit: 'cover', zoom: 1, panX: 0.5, panY: 0.5, len: 15, info: null, busy: false, playing: false };
+const cv = () => $('#clipVid');
+
+function fmtT(s) {
+  if (!isFinite(s)) s = 0;
+  const m = Math.floor(s / 60), r = s - m * 60;
+  const h = Math.floor(m / 60);
+  const ss = (r < 10 ? '0' : '') + r.toFixed(1);
+  return h ? `${h}:${String(m % 60).padStart(2, '0')}:${ss}` : `${m}:${ss}`;
+}
+function parseT(v) {
+  v = String(v).trim().replace(',', '.');
+  if (!v) return NaN;
+  if (!/^[\d:.]+$/.test(v)) return NaN;
+  return v.split(':').reduce((a, p) => a * 60 + (+p || 0), 0);
+}
+
+async function openClip(file) {
+  if (!file) return;
+  if (!isVideoFile(file)) return toast('That isn\'t a video file.', true);
+  if (!T || !edName) { showTab('editor'); await new Promise(r => setTimeout(r, 400)); }
+  if (!edName) return toast('Open a theme in the editor first.', true);
+  try { CL.info = await api(`themes/${enc(edName)}/clip`); } catch (e) { return fail(e); }
+  if (!CL.info.ffmpeg) toast('ffmpeg.exe was not found: set it in Settings first (TRCC\'s copy works).', true);
+  if (CL.url) URL.revokeObjectURL(CL.url);
+  Object.assign(CL, { file, url: URL.createObjectURL(file), dur: 0, start: 0, end: 15, zoom: 1, panX: 0.5, panY: 0.5, busy: false, playing: false });
+  $('#clipFile').textContent = file.name + ' · ' + (file.size / 1048576).toFixed(1) + ' MB';
+  $('#clipFrame').style.setProperty('--ar', CL.info.width / CL.info.height);
+  $('#clipNoVid').hidden = true;
+  $('#clipZoom').value = 1;
+  setBusy(false, '');
+  const v = cv();
+  v.src = CL.url;
+  v.load();
+  $('#clipDlg').showModal();
+  clipRender();
+}
+
+cv().addEventListener('loadedmetadata', () => {
+  const v = cv();
+  CL.dur = v.duration || 0;
+  CL.end = Math.min(CL.dur, CL.start + CL.len);
+  clipRender();
+  v.currentTime = CL.start;
+});
+cv().addEventListener('error', () => {
+  // WebView2 can't play some codecs (HEVC, some MKV/AVI). ffmpeg still can:
+  // the times can be typed in, and the cut works the same.
+  $('#clipNoVid').hidden = false;
+  if (!CL.dur) { CL.dur = 3600; CL.end = CL.start + CL.len; }
+  clipRender();
+});
+
+function clipRender() {
+  const v = cv(), d = CL.dur || 1;
+  const pct = t => (Math.max(0, Math.min(d, t)) / d * 100) + '%';
+  $('#clipSel').style.left = pct(CL.start);
+  $('#clipSel').style.width = (Math.max(0, CL.end - CL.start) / d * 100) + '%';
+  $('#clipHS').style.left = pct(CL.start);
+  $('#clipHE').style.left = pct(CL.end);
+  $('#clipPlayhead').style.left = pct(v.currentTime || 0);
+  $('#clipNow').textContent = fmtT(v.currentTime || 0) + (CL.dur && $('#clipNoVid').hidden ? ' / ' + fmtT(CL.dur) : '');
+  if (document.activeElement !== $('#clipStart')) { $('#clipStart').value = fmtT(CL.start); $('#clipStart').classList.remove('bad'); }
+  if (document.activeElement !== $('#clipEnd')) { $('#clipEnd').value = fmtT(CL.end); $('#clipEnd').classList.remove('bad'); }
+  $$('#clipFit button').forEach(b => b.classList.toggle('on', b.dataset.fit === CL.fit));
+  $$('#clipLens button').forEach(b => b.classList.toggle('on', Math.abs(+b.dataset.len - (CL.end - CL.start)) < 0.05));
+  $('#clipZoomRow').style.opacity = CL.fit === 'cover' ? 1 : .4;
+  $('#clipZoom').disabled = CL.fit !== 'cover';
+  $('#clipZoomVal').textContent = CL.zoom.toFixed(2).replace(/0$/, '') + '×';
+  v.style.objectFit = CL.fit === 'contain' ? 'contain' : CL.fit === 'stretch' ? 'fill' : 'cover';
+  const pos = `${(CL.panX * 100).toFixed(2)}% ${(CL.panY * 100).toFixed(2)}%`;
+  v.style.objectPosition = pos;
+  v.style.transformOrigin = pos;
+  v.style.transform = CL.fit === 'cover' && CL.zoom > 1 ? `scale(${CL.zoom})` : '';
+  $('#clipPlay').textContent = CL.playing ? '❚❚ Pause' : '▶ Play';
+  const len = CL.end - CL.start;
+  const i = CL.info || { width: 0, height: 0, fps: 24 };
+  $('#clipInfo').textContent = CL.busy ? '' : `Clip ${len.toFixed(1)} s · ${i.width}×${i.height} at ${i.fps} fps`;
+  $('#clipGo').disabled = CL.busy || !(len >= 0.2);
+}
+
+function setRange(s, e, keep) {
+  const d = CL.dur || Infinity, maxLen = (CL.info && CL.info.maxSeconds) || 600;
+  s = Math.max(0, Math.min(s, d - 0.2));
+  e = Math.max(s + 0.2, Math.min(e, d, s + maxLen));
+  CL.start = s; CL.end = e;
+  if (!keep) CL.len = e - s;
+  clipRender();
+}
+function seek(t) { const v = cv(); if (isFinite(t)) v.currentTime = Math.max(0, Math.min(t, CL.dur || t)); clipRender(); }
+
+// Play loops the selected part, so you see exactly what the screen will loop.
+function clipTick() {
+  const v = cv();
+  if (CL.playing && v.currentTime >= CL.end - 0.03) v.currentTime = CL.start;
+  if ($('#clipDlg').open) { clipRender(); requestAnimationFrame(clipTick); }
+}
+$('#clipPlay').onclick = () => {
+  const v = cv();
+  CL.playing = !CL.playing;
+  if (CL.playing) {
+    if (v.currentTime < CL.start || v.currentTime >= CL.end - 0.05) v.currentTime = CL.start;
+    v.play().catch(() => { CL.playing = false; clipRender(); });
+    requestAnimationFrame(clipTick);
+  } else v.pause();
+  clipRender();
+};
+$('#clipDlg').addEventListener('keydown', e => {
+  if (e.target.tagName === 'INPUT' && e.target.type === 'text') { if (e.key === 'Enter') e.target.blur(); return; }
+  if (e.code === 'Space') { e.preventDefault(); $('#clipPlay').click(); }
+  if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') { e.preventDefault(); seek(cv().currentTime + (e.key === 'ArrowLeft' ? -1 : 1) * (e.shiftKey ? 5 : 1 / 24)); }
+  if (e.key === '[') setRange(cv().currentTime, cv().currentTime + CL.len, true);
+  if (e.key === ']') setRange(CL.start, cv().currentTime);
+});
+
+// Timeline: drag a handle to move one end, drag the orange part to slide
+// the whole clip, click anywhere else to jump there.
+(() => {
+  const tr = $('#clipTrack');
+  let mode = null, grabT = 0, s0 = 0, e0 = 0;
+  const tAt = ev => { const r = tr.getBoundingClientRect(); return Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width)) * (CL.dur || 0); };
+  tr.addEventListener('pointerdown', ev => {
+    if (!CL.dur) return;
+    tr.setPointerCapture(ev.pointerId);
+    mode = ev.target.id === 'clipHS' ? 's' : ev.target.id === 'clipHE' ? 'e' : ev.target.id === 'clipSel' ? 'm' : 'seek';
+    grabT = tAt(ev); s0 = CL.start; e0 = CL.end;
+    if (mode === 'seek') seek(grabT);
+    ev.preventDefault();
+  });
+  tr.addEventListener('pointermove', ev => {
+    if (!mode) return;
+    const t = tAt(ev);
+    if (mode === 's') { setRange(Math.min(t, CL.end - 0.2), CL.end); seek(CL.start); }
+    else if (mode === 'e') { setRange(CL.start, Math.max(t, CL.start + 0.2)); seek(CL.end); }
+    else if (mode === 'm') { const len = e0 - s0, ns = Math.max(0, Math.min(s0 + t - grabT, CL.dur - len)); setRange(ns, ns + len, true); seek(ns); }
+    else seek(t);
+  });
+  const up = () => { mode = null; };
+  tr.addEventListener('pointerup', up); tr.addEventListener('pointercancel', up);
+})();
+
+// Framing: drag the picture to choose what stays on screen, scroll to zoom.
+(() => {
+  const fr = $('#clipFrame');
+  let drag = null;
+  const overflow = () => {
+    const v = cv(), r = fr.getBoundingClientRect();
+    if (!v.videoWidth) return [0, 0];
+    const s = Math.max(r.width / v.videoWidth, r.height / v.videoHeight) * CL.zoom;
+    return [v.videoWidth * s - r.width, v.videoHeight * s - r.height];
+  };
+  fr.addEventListener('pointerdown', ev => {
+    if (CL.fit !== 'cover') return;
+    fr.setPointerCapture(ev.pointerId); fr.classList.add('dragging');
+    drag = { x: ev.clientX, y: ev.clientY, px: CL.panX, py: CL.panY, o: overflow() };
+  });
+  fr.addEventListener('pointermove', ev => {
+    if (!drag) return;
+    const [ox, oy] = drag.o;
+    if (ox > 1) CL.panX = Math.max(0, Math.min(1, drag.px - (ev.clientX - drag.x) / ox));
+    if (oy > 1) CL.panY = Math.max(0, Math.min(1, drag.py - (ev.clientY - drag.y) / oy));
+    clipRender();
+  });
+  const up = () => { drag = null; fr.classList.remove('dragging'); };
+  fr.addEventListener('pointerup', up); fr.addEventListener('pointercancel', up);
+  fr.addEventListener('wheel', ev => {
+    if (CL.fit !== 'cover') return;
+    ev.preventDefault();
+    CL.zoom = Math.max(1, Math.min(3, CL.zoom * (ev.deltaY < 0 ? 1.08 : 1 / 1.08)));
+    $('#clipZoom').value = CL.zoom; clipRender();
+  }, { passive: false });
+  fr.addEventListener('dblclick', () => { CL.panX = CL.panY = 0.5; CL.zoom = 1; $('#clipZoom').value = 1; clipRender(); });
+})();
+$('#clipZoom').oninput = e => { CL.zoom = +e.target.value; clipRender(); };
+$('#clipFit').onclick = e => { const b = e.target.closest('button'); if (b) { CL.fit = b.dataset.fit; clipRender(); } };
+$('#clipLens').onclick = e => { const b = e.target.closest('button'); if (b) setRange(CL.start, CL.start + +b.dataset.len); };
+$('#clipSetS').onclick = () => setRange(cv().currentTime, cv().currentTime + CL.len, true);
+$('#clipSetE').onclick = () => setRange(CL.start, cv().currentTime);
+for (const [id, which] of [['#clipStart', 's'], ['#clipEnd', 'e']]) {
+  const el = $(id);
+  el.onchange = () => {
+    const t = parseT(el.value);
+    if (!isFinite(t)) { el.classList.add('bad'); return; }
+    el.classList.remove('bad');
+    if (which === 's') { setRange(t, t + CL.len, true); seek(CL.start); } else { setRange(CL.start, t); seek(Math.max(CL.start, CL.end - 1)); }
+  };
+  el.oninput = () => el.classList.toggle('bad', !isFinite(parseT(el.value)));
+}
+
+function closeClip() {
+  if (CL.busy) return;
+  cv().pause(); CL.playing = false;
+  $('#clipDlg').close();
+  cv().removeAttribute('src'); cv().load();
+  if (CL.url) { URL.revokeObjectURL(CL.url); CL.url = ''; }
+}
+$('#clipClose').onclick = $('#clipCancel').onclick = closeClip;
+$('#clipDlg').addEventListener('cancel', e => { e.preventDefault(); closeClip(); });
+
+function setBusy(on, msg, frac) {
+  CL.busy = on;
+  $('#clipProg').hidden = !on;
+  $('#clipProg').classList.toggle('busy', on && frac == null);
+  $('#clipProgBar').style.width = frac == null ? '' : (frac * 100) + '%';
+  $('#clipGo').textContent = on ? msg : 'Put it on my screen';
+  $('#clipCancel').disabled = $('#clipClose').disabled = on;
+  clipRender();
+}
+
+function uploadWithProgress(path, file, onProg) {
+  return new Promise((resolve, reject) => {
+    const x = new XMLHttpRequest();
+    x.open('POST', '/api/' + path);
+    x.setRequestHeader('X-Token', TOKEN); x.setRequestHeader('X-Screen', SCREEN);
+    x.upload.onprogress = e => e.lengthComputable && onProg(e.loaded / e.total);
+    x.onload = () => {
+      let d = x.responseText; try { d = JSON.parse(d); } catch { }
+      if (x.status >= 200 && x.status < 300) resolve(d);
+      else reject(new Error((d && d.error) || d || ('HTTP ' + x.status)));
+    };
+    x.onerror = () => reject(new Error('Upload failed'));
+    const fd = new FormData(); fd.append('file', file); x.send(fd);
+  });
+}
+
+$('#clipGo').onclick = async () => {
+  if (CL.busy || !CL.file) return;
+  cv().pause(); CL.playing = false;
+  const theme = edName;
+  try {
+    setBusy(true, 'Uploading…', 0);
+    const src = await uploadWithProgress(`themes/${enc(theme)}/media`, CL.file, f => setBusy(true, `Uploading… ${Math.round(f * 100)}%`, f));
+    setBusy(true, 'Cutting your clip…');
+    const clip = await api(`themes/${enc(theme)}/clip`, { method: 'POST', body: { src, start: CL.start, end: CL.end, fit: CL.fit, panX: CL.panX, panY: CL.panY, zoom: CL.zoom } });
+    setBusy(true, 'Sending to screen…');
+    if (edName === theme && T) {
+      T.background = Object.assign(T.background || {}, { kind: 'video', media: clip, fit: 'cover' });
+      await api('themes/' + enc(theme), { method: 'PUT', body: T });
+      media = await api(`themes/${enc(theme)}/media`).catch(() => media) || media;
+      sel = 'bg'; renderLayers(); renderProps(); refreshEdit();
+      $('#edSaved').textContent = 'Saved ' + new Date().toLocaleTimeString();
+    }
+    await api(`themes/${enc(theme)}/activate`, { method: 'POST' });
+    setBusy(false, '');
+    closeClip();
+    toast(`It's on your screen: ${fmtT(CL.end - CL.start)} clip from ${fmtT(CL.start)}`);
+    pollState && pollState();
+  } catch (e) { setBusy(false, ''); fail(e); }
+};
+
+// Ways in: the editor's button, the Background "Upload" for videos, and
+// dropping a video anywhere in the window.
+$('#edVideoFile').onchange = e => { openClip(e.target.files[0]); e.target.value = ''; };
+{
+  let depth = 0;
+  const hasFile = e => [...(e.dataTransfer?.types || [])].includes('Files');
+  window.addEventListener('dragenter', e => { if (!hasFile(e)) return; e.preventDefault(); depth++; document.body.classList.add('dropping'); });
+  window.addEventListener('dragover', e => { if (hasFile(e)) e.preventDefault(); });
+  window.addEventListener('dragleave', e => { if (!hasFile(e)) return; if (--depth <= 0) { depth = 0; document.body.classList.remove('dropping'); } });
+  window.addEventListener('drop', e => {
+    if (!hasFile(e)) return;
+    e.preventDefault(); depth = 0; document.body.classList.remove('dropping');
+    const f = [...e.dataTransfer.files].find(isVideoFile);
+    if (f) { if ($('#clipDlg').open) closeClip(); if (currentTab !== 'editor') showTab('editor'); openClip(f); }
+    else toast('Drop a video file (MP4, MOV, WebM, MKV, AVI).', true);
+  });
+}
